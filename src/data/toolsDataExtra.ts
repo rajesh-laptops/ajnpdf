@@ -91,6 +91,11 @@ export const EXTRA_TOOLS_CONTENT: Record<ExtraId, ToolContentData> = {
           'Yes. Tap any text and type. On download the original words are removed from the page and your new text is written as real PDF text in a matching font, so the old text cannot be copied back out.',
       },
       {
+        question: 'Can I also edit Word, Excel or PowerPoint files?',
+        answer:
+          'Yes. Drop a .docx, .xlsx or .pptx file into the same box. Text, formatting, tables, cells with formulas, slides and pictures are edited in the original file and downloaded in the same format. Charts in Excel files are not kept, and the editor tells you before you download.',
+      },
+      {
         question: 'Can I edit a scanned PDF?',
         answer:
           'Yes. The built-in OCR reads scanned pages on your device and makes every word and table cell editable. Recognized pages also become searchable in the downloaded file.',

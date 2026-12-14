@@ -7,6 +7,7 @@
  * Text that the standard fonts cannot encode (Hindi, Telugu, emoji...) returns
  * false so the caller can fall back to a high-resolution image.
  */
+import { embedLibraryFont, findFont } from './fonts';
 import {
   PDFName,
   StandardFonts,
@@ -45,6 +46,7 @@ export interface VectorTextItem {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  strike?: boolean;
   align: 'left' | 'center' | 'right';
   letterSpacing: number;
   lineHeight: number;
@@ -107,7 +109,18 @@ export function isWinAnsiText(text: string): boolean {
 
 export class FontCache {
   private readonly fonts = new Map<StandardFonts, Promise<PDFFont>>();
+  private readonly library = new Map<string, Promise<PDFFont | null>>();
   constructor(private readonly doc: PDFDocument) {}
+  /** Exact open-licensed typeface, or null when the family is not embeddable. */
+  getLibrary(family: string, bold: boolean, italic: boolean): Promise<PDFFont | null> {
+    const key = `${family}|${bold}|${italic}`;
+    let font = this.library.get(key);
+    if (!font) {
+      font = embedLibraryFont(this.doc, family, bold, italic).catch(() => null);
+      this.library.set(key, font);
+    }
+    return font;
+  }
   get(name: StandardFonts): Promise<PDFFont> {
     let font = this.fonts.get(name);
     if (!font) {
@@ -150,8 +163,17 @@ export function rotationAroundCenter(x: number, y: number, width: number, height
  */
 export async function drawVectorText(doc: PDFDocument, page: PDFPage, item: VectorTextItem, fonts: FontCache): Promise<boolean> {
   if (!item.text.trim()) return true;
-  if (!isWinAnsiText(item.text)) return false;
-  const font = await fonts.get(standardFontName(item.fontFamily, item.bold, item.italic));
+  if (findFont(item.fontFamily)?.kind === 'script') return false;
+  let font: PDFFont | null = await fonts.getLibrary(item.fontFamily, item.bold, item.italic);
+  if (font) {
+    const available = new Set(font.getCharacterSet());
+    const covered = [...item.text.replace(/[\r\n\t]/g, '')].every((char) => available.has(char.codePointAt(0) ?? 0));
+    if (!covered) font = null;
+  }
+  if (!font) {
+    if (!isWinAnsiText(item.text)) return false;
+    font = await fonts.get(standardFontName(item.fontFamily, item.bold, item.italic));
+  }
   const fontKey = page.node.newFontDictionary(font.name, font.ref);
   const size = clamp(item.fontSize, 1, 400);
   const lines = item.text.replace(/\r/g, '').split('\n');
@@ -172,6 +194,7 @@ export async function drawVectorText(doc: PDFDocument, page: PDFPage, item: Vect
       : item.y + item.height - Math.min(item.height - size * 0.14, size * 0.88);
 
   const underlines: Array<[number, number, number]> = [];
+  const strikes: Array<[number, number, number]> = [];
   let baseScale = clamp(item.horizontalScale || 1, 0.3, 2.5);
   if (item.calibrateText && item.calibrateWidth && item.calibrateWidth > 0 && isWinAnsiText(item.calibrateText)) {
     const original = font.widthOfTextAtSize(item.calibrateText, size) + Math.max(0, item.calibrateText.length - 1) * item.letterSpacing;
@@ -191,11 +214,12 @@ export async function drawVectorText(doc: PDFDocument, page: PDFPage, item: Vect
     const y = firstBaseline - index * lineHeight;
     ops.push(setCharacterSqueeze(scale * 100), setTextMatrix(1, 0, 0, 1, x, y), showText(font.encodeText(line)));
     if (item.underline) underlines.push([x, y - Math.max(1, size * 0.1), drawn]);
+    if (item.strike) strikes.push([x, y + size * 0.3, drawn]);
   }
   ops.push(endText());
-  if (underlines.length) {
+  if (underlines.length || strikes.length) {
     ops.push(setStrokingRgbColor(r, g, b), setLineWidth(Math.max(0.5, size / 18)));
-    for (const [x, y, w] of underlines) ops.push(moveTo(x, y), lineTo(x + w, y), stroke());
+    for (const [x, y, w] of [...underlines, ...strikes]) ops.push(moveTo(x, y), lineTo(x + w, y), stroke());
   }
   ops.push(popGraphicsState());
   page.pushOperators(...ops);
