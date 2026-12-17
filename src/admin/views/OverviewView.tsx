@@ -176,7 +176,7 @@ export function OverviewView({
               <div>
                 <h2 className="text-base font-semibold text-[#1F2421]">Tool usage overview</h2>
                 <p className="text-xs text-[#5C635F] mt-0.5">
-                  Aggregate runs across the 6 PDF tools
+                  Aggregate runs across all tools
                 </p>
               </div>
               <button

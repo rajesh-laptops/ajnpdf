@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileText, Layers, Maximize2, AlertCircle, Loader2, Image as ImageIcon } from 'lucide-react';
+import { FileText, Layers, Maximize2, AlertCircle, Loader2 } from 'lucide-react';
 
 interface PDFPreviewComponentProps {
   file: File | null;

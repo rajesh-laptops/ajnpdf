@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Trash2, Info, Sparkles, Target, Sliders, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Trash2, Info, Sparkles, Target, Sliders, CheckCircle2 } from 'lucide-react';
 import { TOOLS_CONTENT } from '../data/toolsData';
 import { ToolShell } from '../components/ToolShell';
 import { SizeLinks } from '../components/SizeLinks';

@@ -3,7 +3,7 @@ import { AnimatePresence, Reorder } from 'framer-motion';
 import { GripVertical, ArrowUp, ArrowDown, Trash2, Plus, Info } from 'lucide-react';
 import { TOOLS_CONTENT } from '../data/toolsData';
 import { ToolShell } from '../components/ToolShell';
-import { DropZone } from '../components/DropZone';
+import { DropZone, prepareFiles } from '../components/DropZone';
 import { ProcessingProgress } from '../components/ProcessingProgress';
 import { ResultSuccessCard } from '../components/ResultSuccessCard';
 import {
@@ -215,7 +215,8 @@ export default function MergePdfPage() {
                       disabled={readingFiles}
                       onChange={(e) => {
                         if (e.target.files) {
-                          void handleFilesSelected(Array.from(e.target.files));
+                          const picked = Array.from(e.target.files);
+                          void prepareFiles(picked).then((ready) => handleFilesSelected(ready), () => handleFilesSelected(picked));
                         }
                         e.target.value = '';
                       }}

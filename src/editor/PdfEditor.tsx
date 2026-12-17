@@ -10,17 +10,22 @@
  * - scanned pages that were recognized get an invisible text layer on export.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PDFDocument, PDFName, PDFString, concatTransformationMatrix, degrees, popGraphicsState, pushGraphicsState, rgb } from "pdf-lib";
+import { LineCapStyle, PDFDocument, PDFHexString, PDFName, PDFString, concatTransformationMatrix, degrees, popGraphicsState, pushGraphicsState, rgb } from "pdf-lib";
 import {
   AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, ChevronUp, Circle, Copy,
-  Download, Eraser, FileText, Highlighter, ImagePlus, Italic, Layers3, Link2, Loader2,
-  MousePointer2, PenTool, Plus, Redo2, RotateCcw, RotateCw, Save, ScanText, Table2,
-  Search, ShieldCheck, Square, Trash2, Type, Underline, Undo2, UploadCloud, X, ZoomIn, ZoomOut,
+  Download, Eraser, Highlighter, ImagePlus, Italic, Layers3, Link2, Loader2,
+  MousePointer2, PenTool, Plus, Redo2, RotateCcw, RotateCw, Save, ScanText,
+  Search, ShieldCheck, Square, Trash2, Type, Underline, Undo2, X, ZoomIn, ZoomOut,
+  ArrowDownToLine, ArrowUpToLine, Crop, FilePlus2, FileUp, PenLine, ScanLine, StickyNote, FlipHorizontal2, FlipVertical2, MoreHorizontal, SlidersHorizontal, Sparkles, Strikethrough, Wand2,
 } from "lucide-react";
 import { downloadBlob, getPdfJs } from "../utils/pdfEngine";
 import { trackToolRun } from "../utils/analytics";
 import { removeTextInBoxes, type RemovalBox } from "./contentStream";
-import { FontCache, drawInvisibleWords, drawVectorText, rotationAroundCenter } from "./textWriter";
+import { reusableFontByKey, reusableFontByName, type ReusableFont } from "./fontReuse";
+import { FontCache, drawInvisibleScriptText, drawInvisibleWords, drawVectorText, rotationAroundCenter } from "./textWriter";
+import { ensureFontLoaded, findFont, fontMatchState } from "./fonts";
+import { ColorPicker, CropDialog, FontSelect, SizeSelect } from "./ui";
+import { checkDocument, suggestionsFor, type DocumentIssue, type Suggestion } from "./smartAssist";
 import {
   OCR_LANGUAGE_OPTIONS,
   clearRestoreRecord,
@@ -41,7 +46,7 @@ const ensurePdfJs = async () => {
   return pdfjsLib;
 };
 
-type Mode = "select" | "text" | "whiteout" | "highlight" | "rect" | "ellipse" | "redact" | "link";
+type Mode = "select" | "text" | "whiteout" | "highlight" | "rect" | "ellipse" | "redact" | "link" | "draw" | "note" | "ocrRegion";
 type TextAlign = "left" | "center" | "right";
 type FontMatch = "exact" | "family" | "fallback" | "ocr";
 type TextRenderMode = "vector" | "visual-match";
@@ -67,6 +72,7 @@ type TextObject = BaseObject & {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  strike?: boolean;
   align: TextAlign;
   letterSpacing: number;
   lineHeight: number;
@@ -96,6 +102,10 @@ type RectObject = BaseObject & {
 type ImageObject = BaseObject & {
   type: "image" | "signature";
   dataUrl: string;
+  flipX?: boolean;
+  flipY?: boolean;
+  /** Keep width/height ratio while resizing (default on). */
+  lockAspect?: boolean;
 };
 
 type LinkObject = BaseObject & {
@@ -103,7 +113,67 @@ type LinkObject = BaseObject & {
   url: string;
 };
 
-type EditorObject = TextObject | RectObject | ImageObject | LinkObject;
+/** Freehand stroke; points are x,y pairs normalized to the box (0..1, y up). */
+type InkObject = BaseObject & {
+  type: "ink";
+  points: number[];
+  stroke: string;
+  strokeWidth: number;
+};
+
+/** Sticky-note comment, saved as a real PDF comment (Text annotation). */
+type NoteObject = BaseObject & {
+  type: "note";
+  text: string;
+  color: string;
+};
+
+type EditorObject = TextObject | RectObject | ImageObject | LinkObject | InkObject | NoteObject;
+
+const NOTE_SIZE = 22;
+
+/**
+ * Text lines make the row ink profile spiky (lines, then gaps) while the column
+ * profile stays smooth. When the columns are spikier, the text runs sideways.
+ */
+const textLooksSideways = (canvas: HTMLCanvasElement) => {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || canvas.width < 20 || canvas.height < 20) return false;
+  const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const rows = new Float64Array(height);
+  const cols = new Float64Array(width);
+  let ink = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      if ((data[i] + data[i + 1] + data[i + 2]) / 3 < 160) { rows[y] += 1; cols[x] += 1; ink += 1; }
+    }
+  }
+  if (ink / (width * height) < 0.003) return false;
+  const variation = (profile: Float64Array) => {
+    const trimmed = profile.subarray(Math.floor(profile.length / 20), profile.length - Math.floor(profile.length / 20));
+    const mean = trimmed.reduce((sum, value) => sum + value, 0) / Math.max(1, trimmed.length);
+    const variance = trimmed.reduce((sum, value) => sum + (value - mean) ** 2, 0) / Math.max(1, trimmed.length);
+    return Math.sqrt(variance) / Math.max(mean, 1e-6);
+  };
+  return variation(cols) > variation(rows) * 1.3;
+};
+
+/** Smooth SVG path through normalized ink points, in a w×h box (y down). */
+const inkPath = (points: number[], width: number, height: number) => {
+  const xy = (index: number) => [points[index] * width, (1 - points[index + 1]) * height] as const;
+  if (points.length < 2) return "";
+  const [x0, y0] = xy(0);
+  if (points.length < 4) return `M ${x0.toFixed(2)} ${y0.toFixed(2)} l 0.01 0`;
+  let d = `M ${x0.toFixed(2)} ${y0.toFixed(2)}`;
+  for (let index = 2; index < points.length - 2; index += 2) {
+    const [cx, cy] = xy(index);
+    const [nx, ny] = xy(index + 2);
+    d += ` Q ${cx.toFixed(2)} ${cy.toFixed(2)} ${((cx + nx) / 2).toFixed(2)} ${((cy + ny) / 2).toFixed(2)}`;
+  }
+  const [lx, ly] = xy(points.length - 2);
+  return `${d} L ${lx.toFixed(2)} ${ly.toFixed(2)}`;
+};
 
 type TextHit = {
   id: string;
@@ -157,7 +227,7 @@ type TableGridModel = { canvas: HTMLCanvasElement; cells: TableCellRegion[]; hor
 type OcrRecognizeResult = { data?: { text?: string; tsv?: string; hocr?: string; blocks?: unknown; words?: unknown; [key: string]: unknown } };
 
 const MAX_FILE_MB = 60;
-const MAX_PAGES = 160;
+const MAX_PAGES = 500;
 const MIN_OBJECT_SIZE = 8;
 const DEFAULT_ZOOM = 1.05;
 const OCR_LANGUAGES = OCR_LANGUAGE_OPTIONS;
@@ -432,6 +502,14 @@ const rasterizeMatchedText = async (item: TextObject) => {
       ctx.lineTo(measured, y + Math.max(1, item.fontSize * scale * 0.08));
       ctx.stroke();
     }
+    if (item.strike) {
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = Math.max(1, item.fontSize * scale / 18);
+      ctx.beginPath();
+      ctx.moveTo(0, y - item.fontSize * scale * 0.3);
+      ctx.lineTo(measured, y - item.fontSize * scale * 0.3);
+      ctx.stroke();
+    }
     ctx.restore();
   });
   return canvas.toDataURL("image/png");
@@ -477,7 +555,7 @@ const imageHitsFromOperators = async (page: any, sourceIndex: number): Promise<I
   }
 };
 
-const isPageBackgroundImageHit = (hit: ImageHit, pageWidth: number, pageHeight: number, _nativeTextCount = 0) => {
+const isPageBackgroundImageHit = (hit: ImageHit, pageWidth: number, pageHeight: number) => {
   if (pageWidth <= 0 || pageHeight <= 0) return false;
   const widthRatio = hit.width / pageWidth;
   const heightRatio = hit.height / pageHeight;
@@ -562,7 +640,7 @@ function SignaturePad({ onClose, onInsert }: { onClose: () => void; onInsert: (d
     return { x: ((event.clientX - rect.left) / rect.width) * 620, y: ((event.clientY - rect.top) / rect.height) * 220 };
   };
   const down = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* pointer already released */ }
     drawingRef.current = true;
     lastRef.current = point(event);
   };
@@ -636,6 +714,9 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   const uploadAttemptRef = useRef(0);
   const loadingTaskRef = useRef<any>(null);
   const analysedPdfRef = useRef<any>(null);
+  const insertingPagesRef = useRef(false);
+  const extractFromRef = useRef<number | null>(null);
+  const insertPdfInputRef = useRef<HTMLInputElement>(null);
   const textMeasureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textEditStartRef = useRef<{ id: string; text: string; width: number; height: number; fontSize: number; horizontalScale: number } | null>(null);
 
@@ -674,9 +755,17 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   const [future, setFuture] = useState<Snapshot[]>([]);
   const [clipboard, setClipboard] = useState<EditorObject | null>(null);
   const [signatureOpen, setSignatureOpen] = useState(false);
-  const [restoreRecord, setRestoreRecord] = useState<RestoreRecord | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [dragDraft, setDragDraft] = useState<{ startX: number; startY: number; x: number; y: number } | null>(null);
+  const [inkDraft, setInkDraft] = useState<number[] | null>(null);
+  const [sidewaysSources, setSidewaysSources] = useState<Record<number, boolean>>({});
+  const [guides, setGuides] = useState<{ x?: number; y?: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ id: string; left: number; top: number } | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [redactConfirm, setRedactConfirm] = useState<number | null>(null);
+  const confirmedRedactionsRef = useRef("");
+  const [penColor, setPenColor] = useState("#1d4ed8");
+  const [penWidth, setPenWidth] = useState(2);
   const [inlineEditingId, setInlineEditingId] = useState<string | null>(null);
   const [ocrLanguage, setOcrLanguage] = useState<OcrLanguage>("eng");
   const [ocrGranularity, setOcrGranularity] = useState<OcrGranularity>("word");
@@ -684,7 +773,6 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   const [showTableGuides, setShowTableGuides] = useState(true);
   const [hoveredTextHitId, setHoveredTextHitId] = useState<string | null>(null);
   const [activatingTextHitId, setActivatingTextHitId] = useState<string | null>(null);
-  const [dropActive, setDropActive] = useState(false);
   const [previewRendering, setPreviewRendering] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [previewRenderNonce, setPreviewRenderNonce] = useState(0);
@@ -692,6 +780,13 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   const activePage = useMemo(() => pages.find((page) => page.instanceId === activePageId) ?? pages[0], [pages, activePageId]);
   const viewRotation = (sourceRotation + (activePage?.rotation || 0)) % 360;
   const pageObjects = useMemo(() => objects.filter((item) => item.pageInstanceId === activePage?.instanceId), [objects, activePage?.instanceId]);
+  // Things a moving object can line up with: other objects and the page's text lines.
+  const snapTargets = useMemo(() => {
+    const boxes: Array<{ id: string; x: number; y: number; width: number; height: number }> = pageObjects.filter((item) => !(item.type === "whiteout" && item.sourceHitId)).map(({ id, x, y, width, height }) => ({ id, x, y, width, height }));
+    const hits = activePage ? textHits[activePage.sourceIndex] ?? [] : [];
+    for (const hit of hits.slice(0, 400)) if (!hit.ocr) boxes.push({ id: hit.id, x: hit.x, y: hit.y, width: hit.width, height: hit.height });
+    return boxes;
+  }, [activePage, pageObjects, textHits]);
   const selectedId = selectedIds.at(-1) ?? null;
   const selectedObject = useMemo(() => objects.find((item) => item.id === selectedId) ?? null, [objects, selectedId]);
   const activeSourceIndex = activePage?.sourceIndex;
@@ -778,7 +873,10 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     setObjects(cloneObjects(previous.objects));
     setPages(clonePages(previous.pages));
     clearSelection();
-    if (!previous.pages.some((page) => page.instanceId === activePageId)) setActivePageId(previous.pages[0]?.instanceId ?? "");
+    // Show a page that comes back, otherwise keep the current page when it still exists.
+    const returned = previous.pages.find((page) => !before.pages.some((value) => value.instanceId === page.instanceId));
+    if (returned) setActivePageId(returned.instanceId);
+    else if (!previous.pages.some((page) => page.instanceId === activePageId)) setActivePageId(previous.pages[0]?.instanceId ?? "");
   }, [activePageId, clearSelection, history, snapshot]);
 
   const redo = useCallback(() => {
@@ -790,7 +888,10 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     setObjects(cloneObjects(next.objects));
     setPages(clonePages(next.pages));
     clearSelection();
-    if (!next.pages.some((page) => page.instanceId === activePageId)) setActivePageId(next.pages[0]?.instanceId ?? "");
+    // Show a page that comes back, otherwise keep the current page when it still exists.
+    const returned = next.pages.find((page) => !before.pages.some((value) => value.instanceId === page.instanceId));
+    if (returned) setActivePageId(returned.instanceId);
+    else if (!next.pages.some((page) => page.instanceId === activePageId)) setActivePageId(next.pages[0]?.instanceId ?? "");
   }, [activePageId, clearSelection, future, snapshot]);
 
   const updateObject = useCallback((id: string, patch: Partial<EditorObject>, recordHistory = true) => {
@@ -1891,12 +1992,11 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     ocrWorkerRef.current = null;
     if (worker) void terminateOcrWorkerSafely(worker);
     setOcrBusy(false);
-    setRestoreRecord(null);
     setHoveredTextHitId(null);
     setStatus("OCR stopped — you can retry the current page.");
   }, []);
 
-  const runOcrForSources = useCallback(async (sourceIndexes: number[], automatic = false, granularityOverride?: OcrGranularity) => {
+  const runOcrForSources = useCallback(async (sourceIndexes: number[], automatic = false, granularityOverride?: OcrGranularity, region?: { x: number; y: number; width: number; height: number }) => {
     const pdf = pdfRef.current;
     if (!pdf || ocrRunRef.current) return {} as Record<number, TextHit[]>;
     const requestedSources = [...new Set(sourceIndexes)].filter((sourceIndex) => Number.isInteger(sourceIndex) && sourceIndex >= 0 && sourceIndex < pdf.numPages);
@@ -1953,6 +2053,23 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
             25000,
             `Page ${sourceIndex + 1} could not be prepared for OCR within 25 seconds.`,
           );
+          if (region) {
+            // Area OCR: blank everything outside the chosen box; coordinates stay page-based.
+            const ctx = raster.canvas.getContext("2d");
+            if (ctx) {
+              const left = Math.max(0, region.x * raster.scale);
+              const top = Math.max(0, (raster.height - region.y - region.height) * raster.scale);
+              const right = Math.min(raster.canvas.width, (region.x + region.width) * raster.scale);
+              const bottom = Math.min(raster.canvas.height, (raster.height - region.y) * raster.scale);
+              ctx.save();
+              ctx.fillStyle = "#ffffff";
+              ctx.beginPath();
+              ctx.rect(0, 0, raster.canvas.width, raster.canvas.height);
+              ctx.rect(left, top, right - left, bottom - top);
+              ctx.fill("evenodd");
+              ctx.restore();
+            }
+          }
           const contrastCanvas = prepareOcrCanvas(raster, "contrast");
           const binaryCanvas = prepareOcrCanvas(raster, "binary");
           const contentCrop = buildOcrContentCrop(contrastCanvas, binaryCanvas, raster);
@@ -2030,8 +2147,9 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
           setTextHits((current) => {
             // Force-OCR must work even when a scanned PDF carries a small/hidden native text layer.
             // Keep genuine native PDF hits and replace only the previous OCR layer.
-            const nativeHits = (current[sourceIndex] ?? []).filter((hit) => !hit.ocr);
-            return { ...current, [sourceIndex]: [...nativeHits, ...hits] };
+            const inRegion = (hit: TextHit) => region ? hit.x + hit.width / 2 >= region.x && hit.x + hit.width / 2 <= region.x + region.width && hit.y + hit.height / 2 >= region.y && hit.y + hit.height / 2 <= region.y + region.height : true;
+            const kept = (current[sourceIndex] ?? []).filter((hit) => !hit.ocr || !inRegion(hit));
+            return { ...current, [sourceIndex]: [...kept, ...hits.filter(inRegion)] };
           });
           await new Promise((resolve) => window.setTimeout(resolve, 0));
         }
@@ -2082,13 +2200,24 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     await runOcrForSources(uniqueSourceIndexes, false, ocrGranularity);
   }, [ocrBusy, ocrGranularity, runOcrForSources, uniqueSourceIndexes]);
 
-  const extractPageModel = useCallback(async (pdf: any) => {
+  const checkSideways = useCallback(async (sourceIndex: number) => {
+    try {
+      const sample = await renderPageSample(sourceIndex, 0.5);
+      const sideways = textLooksSideways(sample.canvas);
+      setSidewaysSources((current) => ({ ...current, [sourceIndex]: sideways }));
+      return sideways;
+    } catch {
+      return false;
+    }
+  }, [renderPageSample]);
+
+  const extractPageModel = useCallback(async (pdf: any, startIndex = 0) => {
     const hitMap: Record<number, TextHit[]> = {};
     const imageMap: Record<number, ImageHit[]> = {};
     const thumbMap: Record<number, string> = {};
     const ocrCandidatePages: number[] = [];
     const warnings: string[] = [];
-    for (let sourceIndex = 0; sourceIndex < pdf.numPages; sourceIndex += 1) {
+    for (let sourceIndex = startIndex; sourceIndex < pdf.numPages; sourceIndex += 1) {
       if (pdfRef.current !== pdf) return { ocrCandidatePages: [], warnings: [], textlessPages: [] as number[] };
       let page: any = null;
       try {
@@ -2102,14 +2231,15 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       }
 
       try {
-        const thumbViewport = page.getViewport({ scale: 0.18 });
+        // Large documents get lighter thumbnails to keep memory low.
+        const thumbViewport = page.getViewport({ scale: pdf.numPages > 150 ? 0.12 : 0.18 });
         const thumbCanvas = document.createElement("canvas");
         thumbCanvas.width = Math.max(1, Math.floor(thumbViewport.width));
         thumbCanvas.height = Math.max(1, Math.floor(thumbViewport.height));
         const thumbCtx = thumbCanvas.getContext("2d");
         if (thumbCtx) {
           await page.render({ canvasContext: thumbCtx, canvas: thumbCanvas, viewport: thumbViewport }).promise;
-          if (sourceIndex < 100) thumbMap[sourceIndex] = thumbCanvas.toDataURL("image/jpeg", 0.6);
+          thumbMap[sourceIndex] = thumbCanvas.toDataURL("image/jpeg", pdf.numPages > 150 ? 0.5 : 0.6);
         }
       } catch {
         warnings.push(`page ${sourceIndex + 1} thumbnail skipped`);
@@ -2179,8 +2309,8 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       try {
         const baseViewport = page.getViewport({ scale: 1, rotation: 0 });
         rawImageHits = await imageHitsFromOperators(page, sourceIndex);
-        hasPageRaster = rawImageHits.some((hit) => isPageBackgroundImageHit(hit, baseViewport.width, baseViewport.height, hits.length));
-        imageMap[sourceIndex] = rawImageHits.filter((hit) => !isPageBackgroundImageHit(hit, baseViewport.width, baseViewport.height, hits.length));
+        hasPageRaster = rawImageHits.some((hit) => isPageBackgroundImageHit(hit, baseViewport.width, baseViewport.height));
+        imageMap[sourceIndex] = rawImageHits.filter((hit) => !isPageBackgroundImageHit(hit, baseViewport.width, baseViewport.height));
       } catch {
         imageMap[sourceIndex] = [];
         warnings.push(`page ${sourceIndex + 1} image analysis skipped`);
@@ -2189,9 +2319,16 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       // Missing text, a full-page raster, or failed optional analysis should never block preview.
       if (!hits.length || hasPageRaster) ocrCandidatePages.push(sourceIndex);
       if (pdfRef.current !== pdf) return { ocrCandidatePages: [], warnings: [], textlessPages: [] as number[] };
-      setTextHits({ ...hitMap });
-      setImageHits({ ...imageMap });
-      setThumbnails({ ...thumbMap });
+      // Appended pages merge into the existing model; a fresh document replaces it.
+      if (startIndex) {
+        setTextHits((current) => ({ ...current, ...hitMap }));
+        setImageHits((current) => ({ ...current, ...imageMap }));
+        setThumbnails((current) => ({ ...current, ...thumbMap }));
+      } else {
+        setTextHits({ ...hitMap });
+        setImageHits({ ...imageMap });
+        setThumbnails({ ...thumbMap });
+      }
       if (sourceIndex % 3 === 0) {
         setStatus(`Preview ready • analysing page ${sourceIndex + 1} of ${pdf.numPages}…`);
         await new Promise((resolve) => window.setTimeout(resolve, 0));
@@ -2269,7 +2406,6 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
         const restored = await sanitizeRestoredObjectsForPdf(restore.objects, initialPages, pdf, restore.schemaVersion !== 70);
         if (!current()) return false;
         setObjects(restored);
-        setRestoreRecord(null);
       }
       setPages(initialPages);
       setActivePageId(initialPages[0].instanceId);
@@ -2287,7 +2423,11 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       setPdfEngineReady(false);
       setUploadStage("error");
       const message = caught instanceof Error ? caught.message : "This PDF could not be opened.";
-      setError(/password|encrypt/i.test(message) ? "This PDF is password protected. Unlock a copy using Unlock PDF, then open it here." : message);
+      setError(/password|encrypt/i.test(message)
+        ? "This PDF is password protected. Unlock a copy using Unlock PDF, then open it here."
+        : /invalid pdf|structure|xref|unexpected|bad|corrupt|missing pdf|format error/i.test(message)
+          ? "This PDF is damaged and could not be opened. Try Repair PDF first, then open the repaired copy here."
+          : message);
       setStatus("Choose another PDF or retry opening this file.");
       return false;
     } finally {
@@ -2307,11 +2447,20 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       setStatus(warnings.length ? "Preview ready. Some content could not be detected; you can still add edits." : ocrCandidatePages.length ? "Preview ready. Use Scan page to recognize text in scanned pages." : "Preview ready. Tap or click any text to edit it.");
       // A scanned page has no text to click: recognize the page being viewed right away.
       const viewing = currentPagesRef.current.find((page) => page.instanceId === activePageIdRef.current)?.sourceIndex ?? currentPagesRef.current[0]?.sourceIndex;
-      if (viewing !== undefined && textlessPages.includes(viewing)) void runOcrForSources([viewing], true);
+      // Sideways scans are straightened first (OCR cannot read rotated lines).
+      if (viewing !== undefined && textlessPages.includes(viewing)) void checkSideways(viewing).then((sideways) => { if (!sideways && pdfRef.current === pdf) void runOcrForSources([viewing], true); });
     }).catch(() => {
       if (pdfRef.current === pdf) { setUploadStage("ready"); setStatus("Preview ready. Content detection is unavailable; you can still add edits."); }
     });
-  }, [canvasPreviewReady, extractPageModel, runOcrForSources]);
+  }, [canvasPreviewReady, checkSideways, extractPageModel, runOcrForSources]);
+
+  // Check scanned pages for sideways text when they are first viewed.
+  useEffect(() => {
+    if (activeSourceIndex === undefined || uploadStage !== "ready" || sidewaysSources[activeSourceIndex] !== undefined) return;
+    const hits = textHits[activeSourceIndex];
+    if (!hits || hits.length) return;
+    void checkSideways(activeSourceIndex);
+  }, [activeSourceIndex, checkSideways, sidewaysSources, textHits, uploadStage]);
 
   const openedRef = useRef(false);
   useEffect(() => {
@@ -2332,12 +2481,6 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     }
     void openFile(retryFile);
   }, [file, openFile, pendingPdf]);
-
-  const restoreSession = async () => {
-    if (!restoreRecord) return;
-    const restoredFile = new File([restoreRecord.fileBlob], restoreRecord.fileName, { type: "application/pdf", lastModified: restoreRecord.fileLastModified });
-    await openFile(restoredFile, restoreRecord);
-  };
 
   useEffect(() => {
     if (!activePage || !pdfRef.current) {
@@ -2679,8 +2822,25 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       commitMutation(() => { setObjects((current) => [...current, next]); selectOnly(next.id); setInlineEditingId(next.id); setMode("select"); });
       return;
     }
-    if (["whiteout", "highlight", "rect", "ellipse", "redact", "link"].includes(mode)) {
-      event.currentTarget.setPointerCapture(event.pointerId);
+    if (mode === "draw") {
+      event.preventDefault();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* pointer already released */ }
+      setInkDraft([point.x, point.y]);
+      return;
+    }
+    if (mode === "note") {
+      event.preventDefault();
+      event.stopPropagation();
+      const note: NoteObject = {
+        id: uid("note"), type: "note", pageInstanceId: activePage.instanceId,
+        x: clamp(point.x - NOTE_SIZE / 2, 0, pageSize.width - NOTE_SIZE), y: clamp(point.y - NOTE_SIZE / 2, 0, pageSize.height - NOTE_SIZE),
+        width: NOTE_SIZE, height: NOTE_SIZE, rotation: 0, opacity: 1, text: "", color: "#facc15",
+      };
+      commitMutation(() => { setObjects((current) => [...current, note]); selectOnly(note.id); setMode("select"); setPanelOpen(true); });
+      return;
+    }
+    if (["whiteout", "highlight", "rect", "ellipse", "redact", "link", "ocrRegion"].includes(mode)) {
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* pointer already released */ }
       setDragDraft({ startX: point.x, startY: point.y, x: point.x, y: point.y });
       return;
     }
@@ -2693,17 +2853,48 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       const hit = findTextHitAtPdfPoint(point.x, point.y);
       setHoveredTextHitId((current) => current === hit?.id ? current : (hit?.id ?? null));
     }
+    if (inkDraft) {
+      const lastX = inkDraft[inkDraft.length - 2];
+      const lastY = inkDraft[inkDraft.length - 1];
+      // Skip jitter: keep points at least ~0.6pt apart.
+      if (Math.hypot(point.x - lastX, point.y - lastY) * zoom >= 1.5) setInkDraft((current) => current ? [...current, point.x, point.y] : current);
+      return;
+    }
     if (!dragDraft) return;
     setDragDraft((current) => current ? { ...current, x: point.x, y: point.y } : null);
   };
 
+  const finishInk = () => {
+    const raw = inkDraft;
+    setInkDraft(null);
+    if (!raw || !activePage) return;
+    const xs = raw.filter((_, index) => index % 2 === 0);
+    const ys = raw.filter((_, index) => index % 2 === 1);
+    const pad = penWidth / 2 + 1;
+    const x = Math.min(...xs) - pad;
+    const y = Math.min(...ys) - pad;
+    const width = Math.max(MIN_OBJECT_SIZE, Math.max(...xs) + pad - x);
+    const height = Math.max(MIN_OBJECT_SIZE, Math.max(...ys) + pad - y);
+    const points = raw.map((value, index) => index % 2 === 0 ? (value - x) / width : (value - y) / height);
+    const ink: InkObject = { id: uid("ink"), type: "ink", pageInstanceId: activePage.instanceId, x, y, width, height, rotation: 0, opacity: 1, points, stroke: penColor, strokeWidth: penWidth };
+    // The pen stays active so several strokes can be drawn in a row.
+    commitMutation(() => setObjects((current) => [...current, ink]));
+  };
+
   const endSurfaceAction = () => {
+    if (inkDraft) { finishInk(); return; }
     if (!dragDraft || !activePage) return;
     const x = Math.min(dragDraft.startX, dragDraft.x);
     const y = Math.min(dragDraft.startY, dragDraft.y);
     const width = Math.max(MIN_OBJECT_SIZE, Math.abs(dragDraft.x - dragDraft.startX));
     const height = Math.max(MIN_OBJECT_SIZE, Math.abs(dragDraft.y - dragDraft.startY));
     setDragDraft(null);
+    if (mode === "ocrRegion") {
+      setMode("select");
+      if (width < 12 || height < 6) { setStatus("Drag a box around the text you want to recognize."); return; }
+      void runOcrForSources([activePage.sourceIndex], false, ocrGranularity, { x, y, width, height });
+      return;
+    }
     if (mode === "link") {
       const item: LinkObject = { id: uid("link"), type: "link", pageInstanceId: activePage.instanceId, x, y, width, height, rotation: 0, opacity: 1, url: "https://" };
       commitMutation(() => { setObjects((current) => [...current, item]); selectOnly(item.id); setMode("select"); });
@@ -2795,6 +2986,101 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     commitMutation(() => setPages((current) => current.map((page) => page.instanceId === activePage.instanceId ? { ...page, rotation: (page.rotation + delta + 360) % 360 } : page)));
   };
 
+  /**
+   * Pages are added by appending them to the source PDF and reloading it.
+   * Existing page indexes, detected text and edits stay valid because the
+   * original pages are untouched and keep their positions.
+   */
+  const insertSourcePages = useCallback(async (build: (doc: PDFDocument) => Promise<void>, label: string, replaceActive = false) => {
+    const anchor = activePage;
+    if (!fileBytesRef.current || !pdfRef.current || !anchor) return;
+    if (insertingPagesRef.current) { setStatus("Still adding pages — try again in a moment."); return; }
+    insertingPagesRef.current = true;
+    setError("");
+    setStatus(`Adding ${label}…`);
+    try {
+      const doc = await PDFDocument.load(fileBytesRef.current.slice(0), { updateMetadata: false });
+      const before = doc.getPageCount();
+      await build(doc);
+      const added = doc.getPageCount() - before;
+      if (!added) { setStatus("No pages were added."); return; }
+      if (currentPagesRef.current.length + added > MAX_PAGES) throw new Error(`A document can have up to ${MAX_PAGES} pages in the editor.`);
+      const bytes = await doc.save();
+      await ensurePdfJs();
+      const pdf = await withOcrTimeout<any>(pdfjsLib.getDocument(pdfDocumentOptions(bytes.slice())).promise, 45000, "The new pages could not be opened.");
+      const previous = pdfRef.current;
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      fileBytesRef.current = buffer;
+      sourcePdfRef.current = null;
+      analysedPdfRef.current = pdf;
+      pdfRef.current = pdf;
+      setFile((current) => current ? new File([buffer], current.name, { type: "application/pdf", lastModified: Date.now() }) : current);
+      const inserted: PageInstance[] = Array.from({ length: added }, (_, offset) => ({ instanceId: uid("page"), sourceIndex: before + offset, rotation: 0 }));
+      commitMutation(() => {
+        setPages((current) => {
+          const index = current.findIndex((page) => page.instanceId === anchor.instanceId);
+          const next = [...current];
+          next.splice(index < 0 ? next.length : replaceActive ? index : index + 1, replaceActive && index >= 0 ? 1 : 0, ...inserted);
+          return next;
+        });
+        if (replaceActive) setObjects((current) => current.filter((item) => item.pageInstanceId !== anchor.instanceId));
+        setActivePageId(inserted[0].instanceId);
+        clearSelection();
+      });
+      setPreviewRenderNonce((value) => value + 1);
+      // Let any render that still uses the old document finish first.
+      window.setTimeout(() => { void previous?.destroy?.().catch?.(() => undefined); }, 8000);
+      setStatus(replaceActive ? "Page straightened." : `Added ${added} page${added === 1 ? "" : "s"}.`);
+      // The document is consistent again: further inserts may start while the new pages are analysed.
+      insertingPagesRef.current = false;
+      // If an earlier insert's analysis was cut short by this one, cover its pages too.
+      const from = Math.min(extractFromRef.current ?? before, before);
+      extractFromRef.current = from;
+      const { textlessPages } = await extractPageModel(pdf, from);
+      if (pdfRef.current === pdf) extractFromRef.current = null;
+      if (pdfRef.current === pdf && textlessPages.includes(before) && label !== "a blank page") void runOcrForSources([before], true);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "Pages could not be added.";
+      setError(/encrypt|password/i.test(message) ? "That PDF is password protected. Unlock it first, then insert its pages." : message);
+      setStatus("");
+    } finally {
+      insertingPagesRef.current = false;
+    }
+  }, [activePage, clearSelection, commitMutation, extractPageModel, runOcrForSources]);
+
+  /** Rotate the page content itself (lossless, as a form XObject) so text runs left to right. */
+  const straightenPage = (clockwise: number) => {
+    const sourceIndex = activePage?.sourceIndex;
+    if (sourceIndex === undefined) return;
+    const turn = ((clockwise % 360) + 360) % 360;
+    void insertSourcePages(async (doc) => {
+      const original = doc.getPage(sourceIndex);
+      const { width, height } = original.getSize();
+      const embedded = await doc.embedPage(original);
+      const page = doc.addPage(turn % 180 ? [height, width] : [width, height]);
+      const matrix: [number, number, number, number, number, number] = turn === 90 ? [0, -1, 1, 0, 0, width] : turn === 180 ? [-1, 0, 0, -1, width, height] : turn === 270 ? [0, 1, -1, 0, height, 0] : [1, 0, 0, 1, 0, 0];
+      page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrix));
+      page.drawPage(embedded, { x: 0, y: 0, width, height });
+      page.pushOperators(popGraphicsState());
+    }, "upright page", true);
+  };
+
+  const insertBlankPage = () => {
+    const size = { width: pageSize.width || 595.28, height: pageSize.height || 841.89 };
+    void insertSourcePages(async (doc) => { doc.addPage([size.width, size.height]); }, "a blank page");
+  };
+
+  const insertPagesFromPdf = (picked: File | undefined) => {
+    if (!picked) return;
+    void insertSourcePages(async (doc) => {
+      const validation = await validatePdfFile(picked, MAX_FILE_MB);
+      if (validation) throw new Error(validation);
+      const other = await PDFDocument.load(await picked.arrayBuffer(), { ignoreEncryption: false, updateMetadata: false });
+      const copied = await doc.copyPages(other, other.getPageIndices());
+      copied.forEach((page) => doc.addPage(page));
+    }, `pages from ${picked.name}`);
+  };
+
   const renderSecureRedactedPage = useCallback(async (sourceIndex: number, redactions: RectObject[]) => {
     const raster = await renderPageSample(sourceIndex, 2.0);
     const ctx = raster.canvas.getContext("2d");
@@ -2808,6 +3094,33 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     }
     return { dataUrl: raster.canvas.toDataURL("image/png"), width: raster.width, height: raster.height };
   }, [renderPageSample]);
+
+  const addNoteAnnotation = useCallback((output: PDFDocument, page: any, item: NoteObject) => {
+    const [r, g, b] = (() => { const c = hexToRgb(item.color) as unknown as { red: number; green: number; blue: number }; return [c.red, c.green, c.blue]; })();
+    const annotation = output.context.obj({
+      Type: "Annot",
+      Subtype: "Text",
+      Rect: [item.x, item.y, item.x + NOTE_SIZE, item.y + NOTE_SIZE],
+      Contents: PDFHexString.fromText(item.text),
+      T: PDFHexString.fromText("AJN PDF"),
+      Name: "Comment",
+      C: [r, g, b],
+      F: 4,
+      Open: false,
+      M: PDFString.fromDate(new Date()),
+    });
+    const annotationRef = output.context.register(annotation);
+    let annots: any = null;
+    const existing = page.node.get(PDFName.of("Annots"));
+    if (existing) {
+      try { annots = output.context.lookup(existing); } catch { annots = null; }
+    }
+    if (!annots || typeof annots.push !== "function") {
+      annots = output.context.obj([]);
+      page.node.set(PDFName.of("Annots"), annots);
+    }
+    annots.push(annotationRef);
+  }, []);
 
   const addLinkAnnotation = useCallback((output: PDFDocument, page: any, item: LinkObject) => {
     const url = item.url.trim();
@@ -2846,6 +3159,8 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       let removedCharacters = 0;
       let imageTextCount = 0;
       let searchableWords = 0;
+      let exactFontCount = 0;
+      let searchableScriptCount = 0;
       for (let index = 0; index < pages.length; index += 1) {
         const plan = pages[index];
         setStatus(`Building page ${index + 1} of ${pages.length}…`);
@@ -2854,6 +3169,7 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
         const pageHits = textHits[plan.sourceIndex] ?? [];
         const convertedHere = new Set(ops.map((item) => item.sourceHitId).filter(Boolean) as string[]);
         const skippedCovers = new Set<string>();
+        const reuseBySourceHit = new Map<string, ReusableFont>();
         let targetPage: any;
         if (redactions.length) {
           usedSecureRedaction = true;
@@ -2875,6 +3191,11 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
               covers.forEach((cover, coverIndex) => {
                 removedCharacters += report.removed[coverIndex];
                 const hit = cover.sourceHitId ? sourceHitById.get(cover.sourceHitId) : undefined;
+                const fontUnder = report.fonts[coverIndex];
+                if (hit && !hit.ocr && cover.sourceHitId && fontUnder) {
+                  const reusable = reusableFontByKey(copied, fontUnder.key);
+                  if (reusable) reuseBySourceHit.set(cover.sourceHitId, reusable);
+                }
                 // A native-text cover is no longer needed once every glyph under it is gone:
                 // dropping it keeps table lines and colored backgrounds intact.
                 if (hit && !hit.ocr && report.removed[coverIndex] > 0 && report.blocked[coverIndex] === 0 && !report.formsHaveText) skippedCovers.add(cover.id);
@@ -2889,6 +3210,8 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
         const images = ops.filter((item): item is ImageObject => item.type === "image" || item.type === "signature");
         const texts = ops.filter((item): item is TextObject => item.type === "text");
         const links = ops.filter((item): item is LinkObject => item.type === "link");
+        const inks = ops.filter((item): item is InkObject => item.type === "ink");
+        const notes = ops.filter((item): item is NoteObject => item.type === "note");
         for (const item of rectangles) {
           if (item.type === "ellipse") {
             targetPage.drawEllipse({ x: item.x + item.width / 2, y: item.y + item.height / 2, xScale: item.width / 2, yScale: item.height / 2, color: item.fill === "transparent" ? undefined : hexToRgb(item.fill), borderColor: item.stroke === "transparent" ? undefined : hexToRgb(item.stroke), borderWidth: item.strokeWidth, opacity: item.opacity });
@@ -2896,24 +3219,42 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
             targetPage.drawRectangle({ x: item.x, y: item.y, width: item.width, height: item.height, color: item.fill === "transparent" ? undefined : hexToRgb(item.fill), borderColor: item.stroke === "transparent" ? undefined : hexToRgb(item.stroke), borderWidth: item.strokeWidth, opacity: item.opacity });
           }
         }
-        const drawPicture = async (dataUrl: string, item: { x: number; y: number; width: number; height: number; rotation: number; opacity: number }) => {
+        const drawPicture = async (dataUrl: string, item: { x: number; y: number; width: number; height: number; rotation: number; opacity: number; flipX?: boolean; flipY?: boolean }) => {
           const embedded = await output.embedPng(dataUrlToBytes(dataUrl));
           const rotation = rotationAroundCenter(item.x, item.y, item.width, item.height, item.rotation);
-          if (rotation) targetPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(...rotation));
+          const flipped = Boolean(item.flipX || item.flipY);
+          if (rotation || flipped) targetPage.pushOperators(pushGraphicsState());
+          if (rotation) targetPage.pushOperators(concatTransformationMatrix(...rotation));
+          if (flipped) {
+            // Mirror around the image centre (screen flips use the same centre).
+            const fx = item.flipX ? -1 : 1;
+            const fy = item.flipY ? -1 : 1;
+            const cx = item.x + item.width / 2;
+            const cy = item.y + item.height / 2;
+            targetPage.pushOperators(concatTransformationMatrix(fx, 0, 0, fy, cx - fx * cx, cy - fy * cy));
+          }
           targetPage.drawImage(embedded, { x: item.x, y: item.y, width: item.width, height: item.height, opacity: item.opacity });
-          if (rotation) targetPage.pushOperators(popGraphicsState());
+          if (rotation || flipped) targetPage.pushOperators(popGraphicsState());
         };
         for (const item of images) await drawPicture(item.dataUrl, item);
         for (const item of texts) {
           if (item.background !== "transparent") targetPage.drawRectangle({ x: item.x, y: item.y, width: item.width, height: item.height, color: hexToRgb(item.background), opacity: item.opacity });
           const sourceHit = item.sourceHitId ? sourceHitById.get(item.sourceHitId) : undefined;
           const calibrate = sourceHit?.text && item.autoStyle !== false ? { calibrateText: sourceHit.text, calibrateWidth: sourceHit.width } : {};
-          const drawn = await drawVectorText(output, targetPage, { ...item, ...calibrate }, fonts);
+          // Exact match: the original embedded font is reused when the style is unchanged
+          // and every new character exists in it.
+          const sameStyle = sourceHit && !sourceHit.ocr && item.fontFamily === normalizeDetectedFontFamily(sourceHit.fontFamily) && item.bold === sourceHit.bold && item.italic === sourceHit.italic;
+          const reuse = sameStyle && item.sourceHitId ? reuseBySourceHit.get(item.sourceHitId) ?? null : null;
+          const drawn = await drawVectorText(output, targetPage, { ...item, ...calibrate }, fonts, reuse);
+          if (drawn === "exact") exactFontCount += 1;
           if (!drawn) {
             // Scripts the standard PDF fonts cannot encode (Hindi, Telugu…) keep the
             // browser's shaping by embedding a high-resolution image of the text.
             imageTextCount += 1;
+            await ensureFontLoaded(item.fontFamily, item.bold, item.italic);
             await drawPicture(await rasterizeMatchedText(item), item);
+            // …and add the same words as invisible text so they stay searchable.
+            if (await drawInvisibleScriptText(targetPage, item, fonts)) searchableScriptCount += 1;
           }
         }
         // Scanned pages that were recognized become searchable: unedited OCR words are
@@ -2922,7 +3263,17 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
           const words = pageHits.filter((hit) => hit.text && !hit.visualFallback && !convertedHere.has(hit.id));
           searchableWords += await drawInvisibleWords(targetPage, words, fonts);
         }
+        for (const item of inks) {
+          const d = inkPath(item.points, item.width, item.height);
+          if (!d) continue;
+          const rotation = rotationAroundCenter(item.x, item.y, item.width, item.height, item.rotation);
+          if (rotation) targetPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(...rotation));
+          // Vector ink: sharp at any zoom and small in size.
+          targetPage.drawSvgPath(d, { x: item.x, y: item.y + item.height, borderColor: hexToRgb(item.stroke), borderWidth: item.strokeWidth, borderOpacity: item.opacity, borderLineCap: LineCapStyle.Round });
+          if (rotation) targetPage.pushOperators(popGraphicsState());
+        }
         for (const item of links) addLinkAnnotation(output, targetPage, item);
+        for (const item of notes) addNoteAnnotation(output, targetPage, item);
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
       output.setProducer("AJN PDF Browser Editor");
@@ -2945,9 +3296,10 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       trackToolRun("edit-pdf", 1, pages.length);
       const notes = [
         removedCharacters ? `${removedCharacters} old characters removed from the file` : "",
+        exactFontCount ? `${exactFontCount} edit${exactFontCount === 1 ? "" : "s"} in the original font` : "",
         searchableWords ? `${searchableWords} scanned words made searchable` : "",
         usedSecureRedaction ? "redacted pages flattened securely" : "",
-        imageTextCount ? `${imageTextCount} non-Latin text block${imageTextCount === 1 ? "" : "s"} kept as image` : "",
+        imageTextCount ? `${imageTextCount} Indian-language block${imageTextCount === 1 ? "" : "s"} saved as sharp image${searchableScriptCount ? " + searchable text" : ""}` : "",
       ].filter(Boolean);
       setStatus(`Edited PDF downloaded${notes.length ? ` • ${notes.join(" • ")}` : ""}`);
       setLastExport({ blob, filename });
@@ -2959,7 +3311,21 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     } finally {
       setExporting(false);
     }
-  }, [addLinkAnnotation, file?.name, makeSearchable, objects, pages, renderSecureRedactedPage, sourceHitById, textHits]);
+  }, [addLinkAnnotation, addNoteAnnotation, file?.name, makeSearchable, objects, pages, renderSecureRedactedPage, sourceHitById, textHits]);
+
+  /** Redaction destroys content, so the first download with new redactions asks first. */
+  const requestExport = useCallback(() => {
+    const redactions = objects.filter((item) => item.type === "redact");
+    const signature = redactions.map((item) => `${item.id}:${Math.round(item.x)}:${Math.round(item.y)}:${Math.round(item.width)}:${Math.round(item.height)}`).join("|");
+    if (redactions.length && signature !== confirmedRedactionsRef.current) { setRedactConfirm(redactions.length); return; }
+    void exportPdf();
+  }, [exportPdf, objects]);
+
+  const confirmRedactedExport = () => {
+    confirmedRedactionsRef.current = objects.filter((item) => item.type === "redact").map((item) => `${item.id}:${Math.round(item.x)}:${Math.round(item.y)}:${Math.round(item.width)}:${Math.round(item.height)}`).join("|");
+    setRedactConfirm(null);
+    void exportPdf();
+  };
 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
@@ -2969,8 +3335,13 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       if ((event.ctrlKey || event.metaKey) && key === "z") { event.preventDefault(); if (event.shiftKey) redo(); else undo(); return; }
       if ((event.ctrlKey || event.metaKey) && key === "y") { event.preventDefault(); redo(); return; }
       if ((event.ctrlKey || event.metaKey) && key === "f") { event.preventDefault(); setSearchOpen(true); return; }
-      if ((event.ctrlKey || event.metaKey) && key === "s") { event.preventDefault(); if (!exporting) void exportPdf(); return; }
+      if ((event.ctrlKey || event.metaKey) && key === "s") { event.preventDefault(); if (!exporting) requestExport(); return; }
       if (typing) return;
+      if (event.key === "?" || (event.shiftKey && key === "/")) { event.preventDefault(); setShortcutsOpen(true); return; }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+        const toolKeys: Record<string, Mode> = { v: "select", t: "text", p: "draw", h: "highlight", r: "rect", w: "whiteout", n: "note" };
+        if (toolKeys[key]) { event.preventDefault(); setMode(toolKeys[key]); if (key !== "v") clearSelection(); return; }
+      }
       if ((event.ctrlKey || event.metaKey) && key === "a") {
         event.preventDefault();
         const textIds = pageObjects.filter((item) => item.type === "text").map((item) => item.id);
@@ -2981,7 +3352,7 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       else if ((event.ctrlKey || event.metaKey) && key === "v") { event.preventDefault(); pasteClipboard(); }
       else if ((event.ctrlKey || event.metaKey) && key === "d") { event.preventDefault(); duplicateSelected(); }
       else if (event.key === "Delete" || event.key === "Backspace") { if (selectedIds.length) { event.preventDefault(); deleteSelected(); } }
-      else if (event.key === "Escape") { clearSelection(); setMode("select"); }
+      else if (event.key === "Escape") { clearSelection(); setMode("select"); setContextMenu(null); setShortcutsOpen(false); }
       else if (selectedObject && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
         event.preventDefault();
         const amount = event.shiftKey ? 10 : 1;
@@ -2995,17 +3366,19 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     };
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
-  }, [bulkMakeEditable, clearSelection, copySelected, deleteSelected, duplicateSelected, exporting, exportPdf, pageObjects, pageSize.height, pageSize.width, pasteClipboard, redo, selectedIds.length, selectedObject, undo, updateObject]);
+  }, [bulkMakeEditable, clearSelection, copySelected, deleteSelected, duplicateSelected, exporting, requestExport, pageObjects, pageSize.height, pageSize.width, pasteClipboard, redo, selectedIds.length, selectedObject, undo, updateObject]);
 
   const beginObjectDrag = (event: React.PointerEvent<HTMLDivElement>, item: EditorObject) => {
     if (inlineEditingId === item.id) return;
+    // While drawing or placing a note, objects let the pointer through to the page.
+    if (mode === "draw" || mode === "note") return;
     event.stopPropagation();
     if (event.ctrlKey || event.metaKey || event.shiftKey) toggleSelection(item.id); else if (!selectedIds.includes(item.id)) selectOnly(item.id);
     const start = { clientX: event.clientX, clientY: event.clientY, x: item.x, y: item.y };
     let moved = false;
     let historyBeforeMove: Snapshot | null = null;
     const pointerId = event.pointerId;
-    event.currentTarget.setPointerCapture(pointerId);
+    try { event.currentTarget.setPointerCapture(pointerId); } catch { /* pointer already released */ }
     const move = (moveEvent: PointerEvent) => {
       const screenDx = moveEvent.clientX - start.clientX;
       const screenDy = moveEvent.clientY - start.clientY;
@@ -3014,11 +3387,33 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       const [localDx, localDy] = viewRotation === 90 ? [screenDy, -screenDx] : viewRotation === 180 ? [-screenDx, -screenDy] : viewRotation === 270 ? [-screenDy, screenDx] : [screenDx, screenDy];
       const dx = localDx / zoom;
       const dy = -localDy / zoom;
-      setObjects((current) => current.map((value) => value.id === item.id ? { ...value, x: clamp(start.x + dx, 0, Math.max(0, pageSize.width - value.width)), y: clamp(start.y + dy, 0, Math.max(0, pageSize.height - value.height)) } as EditorObject : value));
+      let nextX = clamp(start.x + dx, 0, Math.max(0, pageSize.width - item.width));
+      let nextY = clamp(start.y + dy, 0, Math.max(0, pageSize.height - item.height));
+      // Snap edges and centres to the page, other objects and existing text lines (hold Alt to move freely).
+      const guide: { x?: number; y?: number } = {};
+      if (!moveEvent.altKey) {
+        const threshold = 5 / zoom;
+        const snap = (value: number, offsets: number[], targets: number[]) => {
+          let best: { delta: number; line: number } | null = null;
+          for (const offset of offsets) for (const target of targets) {
+            const delta = target - (value + offset);
+            if (Math.abs(delta) <= threshold && (!best || Math.abs(delta) < Math.abs(best.delta))) best = { delta, line: target };
+          }
+          return best;
+        };
+        const others = snapTargets.filter((target) => target.id !== item.id);
+        const sx = snap(nextX, [0, item.width / 2, item.width], [pageSize.width / 2, ...others.flatMap((target) => [target.x, target.x + target.width / 2, target.x + target.width])]);
+        const sy = snap(nextY, [0, item.height / 2, item.height], [pageSize.height / 2, ...others.flatMap((target) => [target.y, target.y + target.height / 2, target.y + target.height])]);
+        if (sx) { nextX += sx.delta; guide.x = sx.line; }
+        if (sy) { nextY += sy.delta; guide.y = sy.line; }
+      }
+      setGuides(guide.x !== undefined || guide.y !== undefined ? guide : null);
+      setObjects((current) => current.map((value) => value.id === item.id ? { ...value, x: nextX, y: nextY } as EditorObject : value));
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      setGuides(null);
       if (moved && historyBeforeMove) {
         setHistory((current) => [...current.slice(-59), historyBeforeMove as Snapshot]);
         setFuture([]);
@@ -3036,13 +3431,21 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   const beginResize = (event: React.PointerEvent<HTMLButtonElement>, item: EditorObject) => {
     event.stopPropagation();
     const before = snapshot();
-    const start = { clientX: event.clientX, clientY: event.clientY, width: item.width, height: item.height };
+    const start = { clientX: event.clientX, clientY: event.clientY, width: item.width, height: item.height, y: item.y };
+    const top = item.y + item.height;
+    const keepRatio = (item.type === "image" || item.type === "signature") && item.lockAspect !== false;
+    const ratio = item.height / Math.max(1, item.width);
     const move = (moveEvent: PointerEvent) => {
       const dx = moveEvent.clientX - start.clientX, dy = moveEvent.clientY - start.clientY;
       const [localDx, localDy] = viewRotation === 90 ? [dy, -dx] : viewRotation === 180 ? [-dx, -dy] : viewRotation === 270 ? [-dy, dx] : [dx, dy];
-      const width = clamp(start.width + localDx / zoom, MIN_OBJECT_SIZE, Math.max(MIN_OBJECT_SIZE, pageSize.width - item.x));
-      const height = clamp(start.height + localDy / zoom, MIN_OBJECT_SIZE, Math.max(MIN_OBJECT_SIZE, pageSize.height - item.y));
-      setObjects((current) => current.map((value) => value.id === item.id ? { ...value, width, height } as EditorObject : value));
+      let width = clamp(start.width + localDx / zoom, MIN_OBJECT_SIZE, Math.max(MIN_OBJECT_SIZE, pageSize.width - item.x));
+      // The handle is at the bottom-right on screen: growing downwards keeps the top edge fixed.
+      let height = clamp(start.height + localDy / zoom, MIN_OBJECT_SIZE, Math.max(MIN_OBJECT_SIZE, top));
+      if (keepRatio) {
+        height = clamp(width * ratio, MIN_OBJECT_SIZE, Math.max(MIN_OBJECT_SIZE, top));
+        width = height / ratio;
+      }
+      setObjects((current) => current.map((value) => value.id === item.id ? { ...value, width, height, y: top - height } as EditorObject : value));
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -3084,7 +3487,7 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
       transformOrigin: "center center",
     };
     return (
-      <div key={item.id} data-editor-object={item.type}
+      <div key={item.id} data-editor-object={item.type} data-ajn-object-id={item.id}
         data-ajn-selected={String(selected)}
         data-ajn-source-hit-id={item.sourceHitId ?? undefined}
         data-ajn-auto-style={item.type === "text" ? String(Boolean(item.sourceHitId) && item.autoStyle !== false) : undefined}
@@ -3095,19 +3498,21 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
         data-ajn-font-style={item.type === "text" ? (item.italic ? "italic" : "normal") : undefined}
         data-ajn-horizontal-scale={item.type === "text" ? item.horizontalScale.toFixed(4) : undefined}
         data-ajn-style-confidence={item.type === "text" && item.styleConfidence !== undefined ? item.styleConfidence.toFixed(3) : undefined}
-        onPointerDown={(event) => beginObjectDrag(event, item)} onDoubleClick={(event) => { event.stopPropagation(); selectOnly(item.id); if (item.type === "text") setInlineEditingId(item.id); }}
+        onPointerDown={(event) => beginObjectDrag(event, item)} onContextMenu={(event) => { if (internalCover) return; event.preventDefault(); event.stopPropagation(); selectOnly(item.id); setContextMenu({ id: item.id, left: event.clientX, top: event.clientY }); }} onDoubleClick={(event) => { event.stopPropagation(); selectOnly(item.id); if (item.type === "text") setInlineEditingId(item.id); }}
         className={`absolute ${layerClass} ${internalCover ? "pointer-events-none" : `touch-none select-none ${item.type === "text" ? "cursor-text" : "cursor-move"}`} ${selected ? "ring-2 ring-blue-500 ring-offset-1" : ""}`} style={commonStyle}>
         {item.type === "text" && (inlineEditingId === item.id ? (
           <textarea autoFocus wrap="off" value={item.text} placeholder={item.source === "ocr" && !item.text ? "Type replacement…" : undefined} onFocus={() => rememberTextEditStart(item)} onInput={(event) => updateTextValue(item, event.currentTarget.value)} onBlur={() => finishTextEdit(item.id)} onPointerDown={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); finishTextEdit(item.id); } }}
-            aria-label={item.source === "ocr" ? "Edit OCR image text" : "Edit PDF text"} className="h-full w-full resize-none overflow-hidden border-0 bg-white/95 p-0 outline-none ring-2 ring-violet-500/70" style={{ ...textScaleStyle, fontFamily: cssFontFamily(item), fontSize: item.fontSize * zoom, lineHeight: item.lineHeight, fontWeight: item.bold ? 700 : 400, fontStyle: item.italic ? "italic" : "normal", textDecoration: item.underline ? "underline" : "none", color: item.color, backgroundColor: "transparent", textAlign: item.align, letterSpacing: item.letterSpacing * zoom }} />
+            aria-label={item.source === "ocr" ? "Edit OCR image text" : "Edit PDF text"} className="h-full w-full resize-none overflow-hidden border-0 bg-white/95 p-0 outline-none ring-2 ring-violet-500/70" style={{ ...textScaleStyle, fontFamily: cssFontFamily(item), fontSize: item.fontSize * zoom, lineHeight: item.lineHeight, fontWeight: item.bold ? 700 : 400, fontStyle: item.italic ? "italic" : "normal", textDecoration: [item.underline ? "underline" : "", item.strike ? "line-through" : ""].filter(Boolean).join(" ") || "none", color: item.color, backgroundColor: "transparent", textAlign: item.align, letterSpacing: item.letterSpacing * zoom }} />
         ) : (
-          <div className="pointer-events-none h-full w-full overflow-hidden whitespace-pre" style={{ ...textScaleStyle, fontFamily: cssFontFamily(item), fontSize: item.fontSize * zoom, lineHeight: item.lineHeight, fontWeight: item.bold ? 700 : 400, fontStyle: item.italic ? "italic" : "normal", textDecoration: item.underline ? "underline" : "none", color: item.color, background: item.background === "transparent" ? "transparent" : item.background, textAlign: item.align, letterSpacing: item.letterSpacing * zoom }}>{item.text}</div>
+          <div className="pointer-events-none h-full w-full overflow-hidden whitespace-pre" style={{ ...textScaleStyle, fontFamily: cssFontFamily(item), fontSize: item.fontSize * zoom, lineHeight: item.lineHeight, fontWeight: item.bold ? 700 : 400, fontStyle: item.italic ? "italic" : "normal", textDecoration: [item.underline ? "underline" : "", item.strike ? "line-through" : ""].filter(Boolean).join(" ") || "none", color: item.color, background: item.background === "transparent" ? "transparent" : item.background, textAlign: item.align, letterSpacing: item.letterSpacing * zoom }}>{item.text}</div>
         ))}
-        {(item.type === "image" || item.type === "signature") && <img src={item.dataUrl} alt="" draggable={false} className="pointer-events-none h-full w-full object-fill" />}
+        {(item.type === "image" || item.type === "signature") && <img src={item.dataUrl} alt="" draggable={false} className="pointer-events-none h-full w-full object-fill" style={{ transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})` }} />}
         {(item.type === "whiteout" || item.type === "highlight" || item.type === "rect" || item.type === "redact") && <div className="pointer-events-none h-full w-full" style={{ background: item.fill === "transparent" ? "transparent" : item.fill, border: item.stroke === "transparent" ? undefined : `${Math.max(1, item.strokeWidth * zoom)}px solid ${item.stroke}` }} />}
         {item.type === "ellipse" && <div className="pointer-events-none h-full w-full rounded-[50%]" style={{ background: item.fill === "transparent" ? "transparent" : item.fill, border: item.stroke === "transparent" ? undefined : `${Math.max(1, item.strokeWidth * zoom)}px solid ${item.stroke}` }} />}
+        {item.type === "ink" && <svg className="pointer-events-none h-full w-full overflow-visible" viewBox={`0 0 ${item.width} ${item.height}`} preserveAspectRatio="none"><path d={inkPath(item.points, item.width, item.height)} fill="none" stroke={item.stroke} strokeWidth={item.strokeWidth} strokeLinecap="round" strokeLinejoin="round" /></svg>}
+        {item.type === "note" && <div className="pointer-events-none grid h-full w-full place-items-center rounded-md border border-black/20 shadow-md" style={{ background: item.color }} title={item.text || "Comment"}><StickyNote className="h-3/4 w-3/4 text-slate-800/80" /></div>}
         {item.type === "link" && <div className="pointer-events-none grid h-full w-full place-items-center border-2 border-dashed border-cyan-500 bg-cyan-100/20 text-[10px] font-black text-cyan-700"><Link2 className="h-4 w-4" /></div>}
-        {selected && !internalCover && <button type="button" aria-label="Resize selected object" onPointerDown={(event) => beginResize(event, item)} className="absolute -bottom-2 -right-2 h-4 w-4 rounded-full border-2 border-white bg-blue-600 shadow" />}
+        {selected && !internalCover && item.type !== "note" && <button type="button" aria-label="Resize selected object" onPointerDown={(event) => beginResize(event, item)} className="absolute -bottom-2 -right-2 h-4 w-4 rounded-full border-2 border-white bg-blue-600 shadow" />}
       </div>
     );
   };
@@ -3158,7 +3563,6 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     setStatus("");
     setError("");
     setOcrBusy(false);
-    setRestoreRecord(null);
     setHoveredTextHitId(null);
     setActivatingTextHitId(null);
     // Unsaved edits stay recoverable from the Edit PDF page ("Continue editing").
@@ -3167,6 +3571,177 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
   }, [clearSelection, onClose]);
 
 
+  /* ---------- Exact font check (original embedded font) ---------- */
+  const sourcePdfRef = useRef<Promise<PDFDocument> | null>(null);
+  const [exactInfo, setExactInfo] = useState<{ id: string; text: string; ok: boolean; reason: string } | null>(null);
+  const exactTarget = objects.find((item): item is TextObject => item.type === "text" && item.id === selectedId);
+  useEffect(() => {
+    const item = exactTarget;
+    const hit = item?.sourceHitId ? sourceHitById.get(item.sourceHitId) : undefined;
+    if (!item || !hit || hit.ocr || !fileBytesRef.current) { setExactInfo(null); return; }
+    const sameStyle = item.fontFamily === normalizeDetectedFontFamily(hit.fontFamily) && item.bold === hit.bold && item.italic === hit.italic;
+    if (!sameStyle) { setExactInfo({ id: item.id, text: item.text, ok: false, reason: "Font or style changed" }); return; }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          if (!sourcePdfRef.current) sourcePdfRef.current = PDFDocument.load(fileBytesRef.current!.slice(0), { ignoreEncryption: true, updateMetadata: false });
+          const source = await sourcePdfRef.current;
+          const font = reusableFontByName(source.getPage(hit.sourceIndex), hit.fontFamily);
+          const ok = Boolean(font && item.text.replace(/\r/g, "").split("\n").every((line) => font.encode(line)));
+          if (!cancelled) setExactInfo({ id: item.id, text: item.text, ok, reason: !font ? "Original font is not embedded" : ok ? "" : "Some letters are not in the original font" });
+        } catch {
+          if (!cancelled) setExactInfo(null);
+        }
+      })();
+    }, 150);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [exactTarget, sourceHitById]);
+
+  /* ---------- Smart assist, image tools, gestures ---------- */
+  const [cropOpen, setCropOpen] = useState(false);
+  const [documentIssues, setDocumentIssues] = useState<DocumentIssue[] | null>(null);
+  const [floatPos, setFloatPos] = useState<{ left: number; top: number } | null>(null);
+
+  const fitToWidth = useCallback(() => {
+    const available = (viewportRef.current?.clientWidth ?? window.innerWidth) - (window.innerWidth < 640 ? 24 : 48);
+    const width = viewRotation % 180 ? pageSize.height : pageSize.width;
+    setZoom(clamp(available / Math.max(1, width), 0.3, 2.6));
+  }, [pageSize.height, pageSize.width, viewRotation]);
+
+  const assistLines = useMemo(() => currentTextHits.filter((hit) => !hit.ocr || hit.text).map((hit) => ({ x: hit.x, y: hit.y, width: hit.width, height: hit.height, fontSize: hit.fontSize, fontFamily: hit.fontFamily, bold: hit.bold })), [currentTextHits]);
+  const selectionSuggestions = useMemo(() => {
+    const texts = objects.filter((item): item is TextObject => item.type === "text" && selectedIds.includes(item.id));
+    if (!texts.length) return [];
+    // keep the primary (last clicked) object first
+    texts.sort((a, b) => (a.id === selectedId ? -1 : b.id === selectedId ? 1 : 0));
+    return suggestionsFor(texts, { lines: assistLines, pageWidth: pageSize.width, pageHeight: pageSize.height, fitScale: (item) => screenFitFor(item as TextObject) });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assistLines, objects, pageSize.height, pageSize.width, selectedId, selectedIds]);
+
+  const applySuggestion = useCallback(async (suggestion: Suggestion) => {
+    if (suggestion.action === "rematch") { await rematchSelectedTextStyle(); return; }
+    commitMutation(() => setObjects((current) => current.map((item) => {
+      const change = suggestion.patches.find((entry) => entry.id === item.id);
+      return change ? ({ ...item, ...change.patch } as EditorObject) : item;
+    })));
+    setStatus(`${suggestion.label} applied`);
+  }, [commitMutation, rematchSelectedTextStyle]);
+
+  const runDocumentCheck = () => checkDocument(
+    pages.map((page) => ({ instanceId: page.instanceId, width: pageSize.width, height: pageSize.height, texts: objects.filter((item): item is TextObject => item.type === "text" && item.pageInstanceId === page.instanceId) })),
+    (item) => screenFitFor(item as TextObject),
+  );
+
+  const moveLayer = (direction: 1 | -1) => {
+    if (!selectedObject) return;
+    commitMutation(() => setObjects((current) => {
+      const index = current.findIndex((item) => item.id === selectedObject.id);
+      let target = index + direction;
+      while (target >= 0 && target < current.length && current[target].pageInstanceId !== selectedObject.pageInstanceId) target += direction;
+      if (index < 0 || target < 0 || target >= current.length) return current;
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    }));
+  };
+
+  const applyCrop = async (crop: { x: number; y: number; width: number; height: number }) => {
+    const image = selectedObject;
+    setCropOpen(false);
+    if (!image || (image.type !== "image" && image.type !== "signature")) return;
+    try {
+      const element = new Image();
+      await new Promise<void>((resolve, reject) => { element.onload = () => resolve(); element.onerror = () => reject(new Error("Image could not be read.")); element.src = image.dataUrl; });
+      const sx = Math.round(crop.x * element.naturalWidth);
+      const sy = Math.round(crop.y * element.naturalHeight);
+      const sw = Math.max(1, Math.round(crop.width * element.naturalWidth));
+      const sh = Math.max(1, Math.round(crop.height * element.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = sw; canvas.height = sh;
+      canvas.getContext("2d")?.drawImage(element, sx, sy, sw, sh, 0, 0, sw, sh);
+      // Keep the kept area exactly where it was on the page.
+      updateObject(image.id, {
+        dataUrl: canvas.toDataURL("image/png"),
+        x: image.x + image.width * crop.x,
+        y: image.y + image.height * (1 - crop.y - crop.height),
+        width: image.width * crop.width,
+        height: image.height * crop.height,
+      } as Partial<EditorObject>);
+      setStatus("Image cropped");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Image could not be cropped.");
+    }
+  };
+
+  // Desktop floating toolbar: sits just above the selected object, or below it near the top.
+  useEffect(() => {
+    const section = viewportRef.current;
+    if (!section || !selectedObject || (selectedObject.type !== "text" && selectedObject.type !== "image" && selectedObject.type !== "signature")) { setFloatPos(null); return; }
+    const place = () => {
+      const element = section.querySelector<HTMLElement>(`[data-ajn-object-id="${selectedObject.id}"]`);
+      if (!element) { setFloatPos(null); return; }
+      const box = element.getBoundingClientRect();
+      const host = section.getBoundingClientRect();
+      const barHeight = 52;
+      const above = box.top - host.top + section.scrollTop - barHeight - 8;
+      const top = above < section.scrollTop + 4 ? box.bottom - host.top + section.scrollTop + 8 : above;
+      const left = clamp(box.left - host.left + section.scrollLeft, section.scrollLeft + 8, section.scrollLeft + Math.max(8, section.clientWidth - 420));
+      setFloatPos({ left, top });
+    };
+    place();
+    section.addEventListener("scroll", place, { passive: true });
+    window.addEventListener("resize", place);
+    return () => { section.removeEventListener("scroll", place); window.removeEventListener("resize", place); };
+  }, [selectedObject, zoom, activePageId]);
+
+  // Touch: pinch to zoom, two-finger horizontal swipe to change page.
+  const gestureRef = useRef<{ distance: number; zoom: number; x: number; paged: boolean } | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const goToPageRef = useRef<(offset: number) => void>(() => undefined);
+  useEffect(() => {
+    const section = viewportRef.current;
+    if (!section) return;
+    const measure = (event: TouchEvent) => {
+      const [a, b] = [event.touches[0], event.touches[1]];
+      return { distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), x: (a.clientX + b.clientX) / 2 };
+    };
+    const start = (event: TouchEvent) => {
+      if (event.touches.length !== 2) return;
+      const m = measure(event);
+      gestureRef.current = { distance: m.distance, zoom: zoomRef.current, x: m.x, paged: false };
+    };
+    const move = (event: TouchEvent) => {
+      const gesture = gestureRef.current;
+      if (!gesture || event.touches.length !== 2) return;
+      event.preventDefault();
+      const m = measure(event);
+      const ratio = m.distance / Math.max(1, gesture.distance);
+      if (Math.abs(ratio - 1) > 0.08) setZoom(clamp(gesture.zoom * ratio, 0.3, 2.6));
+      else if (!gesture.paged && Math.abs(m.x - gesture.x) > 90) {
+        gesture.paged = true;
+        goToPageRef.current(m.x < gesture.x ? 1 : -1);
+      }
+    };
+    const end = () => { gestureRef.current = null; };
+    section.addEventListener("touchstart", start, { passive: true });
+    section.addEventListener("touchmove", move, { passive: false });
+    section.addEventListener("touchend", end);
+    section.addEventListener("touchcancel", end);
+    return () => {
+      section.removeEventListener("touchstart", start);
+      section.removeEventListener("touchmove", move);
+      section.removeEventListener("touchend", end);
+      section.removeEventListener("touchcancel", end);
+    };
+  }, []);
+
+  // Fonts chosen in the editor are loaded for on-screen display.
+  useEffect(() => {
+    for (const item of objects) if (item.type === "text" && findFont(item.fontFamily)?.kind !== "system") void ensureFontLoaded(item.fontFamily, item.bold, item.italic);
+  }, [objects]);
+
   const committedEditorFile = file ?? pendingPdf ?? pendingPdfRef.current;
   const committedEditorFileName = committedEditorFile?.name || selectedPdfName || "Selected PDF";
   const activePageIndex = activePage ? pages.findIndex((page) => page.instanceId === activePage.instanceId) : -1;
@@ -3174,78 +3749,171 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
     const target = pages[activePageIndex + offset];
     if (target) { setActivePageId(target.instanceId); clearSelection(); }
   };
-  const panelVisible = panelOpen || Boolean(selectedObject);
+  goToPageRef.current = goToPage;
+  const selectedText = selectedObject?.type === "text" ? selectedObject : null;
+  const selectedImage = selectedObject?.type === "image" || selectedObject?.type === "signature" ? selectedObject : null;
+  // Phones: the bottom sheet opens only on request ("More"/"Options"); desktop always shows the panel.
+  const panelVisible = panelOpen;
   const frameWidth = Math.max(280, (viewRotation % 180 ? pageSize.height : pageSize.width) * zoom);
   const busy = exporting || loading || ocrBusy;
+  const selectedSourceHit = selectedText?.sourceHitId ? sourceHitById.get(selectedText.sourceHitId) : undefined;
+  const exactReady = Boolean(selectedText && exactInfo?.id === selectedText.id && exactInfo.text === selectedText.text && exactInfo.ok);
+  const matchState = !selectedText ? "fallback" : exactReady ? "exact" : (() => { const state = fontMatchState(selectedSourceHit && !selectedSourceHit.ocr ? selectedSourceHit.fontFamily : undefined, selectedText.fontFamily); return state === "exact" && selectedSourceHit && !selectedSourceHit.ocr ? "visual" : state; })();
+  const setText = (patch: Partial<TextObject>, record = true) => { if (selectedText) updateObject(selectedText.id, { ...patch, autoStyle: false } as Partial<EditorObject>, record); };
+  const toolsRow = (
+    <>
+      <ToolbarButton title="Select and edit text" active={mode === "select"} onClick={() => setMode("select")}><MousePointer2 className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Add text" active={mode === "text"} onClick={() => setMode("text")}><Type className="h-4 w-4" /><span className="hidden md:inline">Text</span></ToolbarButton>
+      <ToolbarButton title={ocrBusy ? "Stop OCR" : "Scan page (OCR) to edit scanned text"} disabled={activeSourceIndex === undefined} onClick={() => { if (ocrBusy) cancelOcr(); else void scanCurrentPage(); }}>{ocrBusy ? <X className="h-4 w-4" /> : <ScanText className="h-4 w-4" />}<span className="hidden md:inline">{ocrBusy ? "Stop" : "Scan"}</span></ToolbarButton>
+      <ToolbarButton title="Recognize text in an area (drag a box)" active={mode === "ocrRegion"} disabled={ocrBusy || activeSourceIndex === undefined} onClick={() => setMode(mode === "ocrRegion" ? "select" : "ocrRegion")}><ScanLine className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Make all text on this page editable" disabled={loading || ocrBusy} onClick={() => void bulkMakeEditable("page")}><Layers3 className="h-4 w-4" /><span className="hidden xl:inline">Page text</span></ToolbarButton>
+      <ToolbarButton title="Find and replace (Ctrl+F)" active={searchOpen} onClick={() => setSearchOpen((current) => !current)}><Search className="h-4 w-4" /></ToolbarButton>
+      <span className="mx-1 h-6 w-px shrink-0 bg-slate-200" />
+      <ToolbarButton title={selectedObject?.type === "image" ? "Replace selected image" : "Insert image"} onClick={() => imageInputRef.current?.click()}><ImagePlus className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Draw signature" onClick={() => setSignatureOpen(true)}><PenTool className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="White-out (removes the text underneath)" active={mode === "whiteout"} onClick={() => setMode("whiteout")}><Eraser className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Secure redact area" active={mode === "redact"} onClick={() => setMode("redact")}><ShieldCheck className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Highlight" active={mode === "highlight"} onClick={() => setMode("highlight")}><Highlighter className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Rectangle" active={mode === "rect"} onClick={() => setMode("rect")}><Square className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Ellipse" active={mode === "ellipse"} onClick={() => setMode("ellipse")}><Circle className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Add link area" active={mode === "link"} onClick={() => setMode("link")}><Link2 className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Freehand pen (draw)" active={mode === "draw"} onClick={() => { const next = mode === "draw" ? "select" : "draw"; setMode(next); clearSelection(); if (next === "draw" && window.innerWidth >= 1024) setPanelOpen(true); }}><PenLine className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Add comment (sticky note)" active={mode === "note"} onClick={() => setMode("note")}><StickyNote className="h-4 w-4" /></ToolbarButton>
+      <span className="mx-1 h-6 w-px shrink-0 bg-slate-200" />
+      <ToolbarButton title="Copy selected" disabled={!selectedObject} onClick={copySelected}><Copy className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Delete selected" disabled={!selectedIds.length} onClick={deleteSelected}><Trash2 className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Zoom out" onClick={() => setZoom((current) => Math.max(0.3, current - 0.1))}><ZoomOut className="h-4 w-4" /></ToolbarButton>
+      <button type="button" title="Fit page width" onClick={fitToWidth} className="min-w-11 shrink-0 rounded-lg px-1 text-center text-[11px] font-black text-slate-600 hover:bg-slate-100">{Math.round(zoom * 100)}%</button>
+      <ToolbarButton title="Zoom in" onClick={() => setZoom((current) => Math.min(2.6, current + 0.1))}><ZoomIn className="h-4 w-4" /></ToolbarButton>
+      <span className="flex-1" />
+      <ToolbarButton title="Keyboard shortcuts (?)" onClick={() => setShortcutsOpen(true)}><span className="text-sm font-black leading-none">?</span></ToolbarButton>
+      <ToolbarButton title="Options: OCR, smart assist, page tools" active={panelVisible} onClick={() => setPanelOpen((open) => !open)}><SlidersHorizontal className="h-4 w-4" /><span className="lg:hidden">Options</span></ToolbarButton>
+    </>
+  );
+  const textFormatBar = selectedText ? (
+    <div className="flex items-center gap-1" data-ajn-format-bar="true">
+      <div className="w-[132px] shrink-0"><FontSelect compact value={selectedText.fontFamily} detected={selectedSourceHit && !selectedSourceHit.ocr ? normalizeDetectedFontFamily(selectedSourceHit.fontFamily) : undefined} onChange={(fontFamily) => setText({ fontFamily, loadedFontName: "" })} /></div>
+      <div className="w-[72px] shrink-0"><SizeSelect value={selectedText.fontSize} onChange={(fontSize) => setText({ fontSize, matchedFontSize: fontSize })} /></div>
+      <div className="w-[46px] shrink-0 [&_span.text-xs]:hidden"><ColorPicker label="Text color" value={selectedText.color} onChange={(color) => setText({ color })} /></div>
+      <ToolbarButton title="Bold" active={selectedText.bold} onClick={() => setText({ bold: !selectedText.bold })}><Bold className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Italic" active={selectedText.italic} onClick={() => setText({ italic: !selectedText.italic })}><Italic className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Underline" active={selectedText.underline} onClick={() => setText({ underline: !selectedText.underline })}><Underline className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="More text options" onClick={() => setPanelOpen(true)}><MoreHorizontal className="h-4 w-4" /></ToolbarButton>
+    </div>
+  ) : null;
+  const imageBar = selectedImage ? (
+    <div className="flex items-center gap-1" data-ajn-image-bar="true">
+      <ToolbarButton title="Replace image" onClick={() => imageInputRef.current?.click()}><ImagePlus className="h-4 w-4" /><span>Replace</span></ToolbarButton>
+      <ToolbarButton title="Crop image" onClick={() => setCropOpen(true)}><Crop className="h-4 w-4" /><span>Crop</span></ToolbarButton>
+      <ToolbarButton title="Rotate 90°" onClick={() => updateObject(selectedImage.id, { rotation: (((selectedImage.rotation - 90) % 360) + 360) % 360 } as Partial<EditorObject>)}><RotateCw className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Flip horizontally" active={Boolean(selectedImage.flipX)} onClick={() => updateObject(selectedImage.id, { flipX: !selectedImage.flipX } as Partial<EditorObject>)}><FlipHorizontal2 className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="Delete image" onClick={deleteSelected}><Trash2 className="h-4 w-4" /></ToolbarButton>
+      <ToolbarButton title="More image options" onClick={() => setPanelOpen(true)}><MoreHorizontal className="h-4 w-4" /></ToolbarButton>
+    </div>
+  ) : null;
+  const label = (text: string) => <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{text}</span>;
+  const assistList = (items: Suggestion[]) => items.length ? (
+    <div className="space-y-1.5" data-ajn-smart-assist="true">
+      {items.map((item) => (
+        <div key={item.id} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+          <Sparkles className={`h-4 w-4 shrink-0 ${item.tone === "fix" ? "text-amber-500" : "text-blue-500"}`} />
+          <div className="min-w-0 flex-1"><p className="truncate text-xs font-bold text-slate-800">{item.label}</p>{item.detail && <p className="truncate text-[11px] text-slate-500">{item.detail}</p>}</div>
+          <button type="button" onClick={() => void applySuggestion(item)} className="shrink-0 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-slate-700">Apply</button>
+        </div>
+      ))}
+    </div>
+  ) : <p className="rounded-xl bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">Looks consistent</p>;
 
   return (
-    <div data-ajn-editor-shell="true" data-ajn-preview-ready={canvasPreviewReady} data-ajn-page-rotation={viewRotation} data-ajn-workspace-mode={workspaceMode} data-ajn-editor-stage={uploadStage} className="fixed inset-0 z-[70] flex flex-col bg-[#e5e7eb] text-slate-950" role="dialog" aria-modal="true" aria-label={`Editing ${committedEditorFileName}`}>
+    <div data-ajn-editor-shell="true" data-ajn-preview-ready={canvasPreviewReady} data-ajn-page-rotation={viewRotation} data-ajn-workspace-mode={workspaceMode} data-ajn-editor-stage={uploadStage} className="fixed inset-0 z-[70] flex flex-col bg-[radial-gradient(circle_at_top,#eef2ff_0,#e5e7eb_55%)] text-slate-950" role="dialog" aria-modal="true" aria-label={`Editing ${committedEditorFileName}`}>
+      {contextMenu && (() => {
+        const target = objects.find((item) => item.id === contextMenu.id);
+        if (!target) return null;
+        const run = (action: () => void) => () => { setContextMenu(null); action(); };
+        const entry = "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100";
+        return <div className="fixed inset-0 z-[400]" onPointerDown={() => setContextMenu(null)} onContextMenu={(event) => { event.preventDefault(); setContextMenu(null); }}>
+          <div role="menu" aria-label="Object actions" data-ajn-context-menu="true" onPointerDown={(event) => event.stopPropagation()} className="absolute w-48 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-2xl backdrop-blur" style={{ left: Math.min(contextMenu.left, window.innerWidth - 200), top: Math.min(contextMenu.top, window.innerHeight - 230) }}>
+            {target.type === "text" && <button type="button" role="menuitem" className={entry} onClick={run(() => { selectOnly(target.id); setInlineEditingId(target.id); })}><Type className="h-4 w-4" />Edit text</button>}
+            <button type="button" role="menuitem" className={entry} onClick={run(duplicateSelected)}><Plus className="h-4 w-4" />Duplicate</button>
+            <button type="button" role="menuitem" className={entry} onClick={run(copySelected)}><Copy className="h-4 w-4" />Copy</button>
+            <button type="button" role="menuitem" className={entry} onClick={run(() => moveLayer(1))}><ArrowUpToLine className="h-4 w-4" />Bring forward</button>
+            <button type="button" role="menuitem" className={entry} onClick={run(() => moveLayer(-1))}><ArrowDownToLine className="h-4 w-4" />Send backward</button>
+            <button type="button" role="menuitem" className={`${entry} text-red-700 hover:bg-red-50`} onClick={run(deleteSelected)}><Trash2 className="h-4 w-4" />Delete</button>
+          </div>
+        </div>;
+      })()}
+      {redactConfirm !== null && <div className="fixed inset-0 z-[400] grid place-items-center bg-slate-900/40 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Confirm redaction">
+        <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
+          <div className="flex items-center gap-2 text-red-700"><ShieldCheck className="h-5 w-5" /><h2 className="text-sm font-black">Redaction is permanent</h2></div>
+          <p className="mt-2 text-xs leading-5 text-slate-600">{redactConfirm} area{redactConfirm === 1 ? "" : "s"} will be blacked out. Pages with redactions are saved as images, so the hidden text cannot be copied, searched or recovered. Your original file is not changed.</p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" onClick={() => setRedactConfirm(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700">Cancel</button>
+            <button type="button" autoFocus onClick={confirmRedactedExport} className="rounded-xl bg-red-600 px-4 py-2 text-xs font-black text-white hover:bg-red-700">Redact &amp; download</button>
+          </div>
+        </div>
+      </div>}
+      {shortcutsOpen && <div className="fixed inset-0 z-[400] grid place-items-center bg-slate-900/40 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" onPointerDown={() => setShortcutsOpen(false)}>
+        <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl" onPointerDown={(event) => event.stopPropagation()}>
+          <div className="flex items-center justify-between"><h2 className="text-sm font-black text-slate-900">Keyboard shortcuts</h2><button type="button" aria-label="Close" onClick={() => setShortcutsOpen(false)} className="rounded-lg p-1 hover:bg-slate-100"><X className="h-4 w-4" /></button></div>
+          <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
+            {[["Ctrl Z / Ctrl Y", "Undo / redo"], ["Ctrl S", "Download PDF"], ["Ctrl F", "Find and replace"], ["Ctrl C / Ctrl V / Ctrl D", "Copy / paste / duplicate"], ["Ctrl A", "Select all text on the page"], ["Delete", "Delete selection"], ["Arrows (Shift = 10pt)", "Nudge selection"], ["Alt while dragging", "Move without snapping"], ["V T P H R W N", "Select, text, pen, highlight, rectangle, white-out, comment"], ["Esc", "Finish editing / back to select"], ["?", "Show this list"]].map(([keys, what]) => <React.Fragment key={keys}><dt><kbd className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">{keys}</kbd></dt><dd className="text-slate-600">{what}</dd></React.Fragment>)}
+          </dl>
+        </div>
+      </div>}
       {signatureOpen && <SignaturePad onClose={() => setSignatureOpen(false)} onInsert={addSignature} />}
-      <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={(event) => { const picked = event.target.files?.[0]; if (picked) { if (selectedObject?.type === "image") void replaceSelectedImageFile(picked); else void addImage(picked); } event.currentTarget.value = ""; }} />
+      {cropOpen && selectedImage && <CropDialog src={selectedImage.dataUrl} onCancel={() => setCropOpen(false)} onApply={(crop) => void applyCrop(crop)} />}
+      <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" className="hidden" onChange={(event) => { const picked = event.target.files?.[0]; if (picked) { if (selectedObject?.type === "image") void replaceSelectedImageFile(picked); else void addImage(picked); } event.currentTarget.value = ""; }} />
 
-      <header className="z-[100] shrink-0 border-b border-slate-200 bg-white shadow-sm">
+      <header className="z-[100] shrink-0 border-b border-white/60 bg-white/80 shadow-[0_1px_0_rgba(15,23,42,.04)] backdrop-blur-xl">
         <div className="flex h-14 items-center gap-2 px-2 sm:px-4">
-          <button type="button" onClick={() => void resetEditor()} aria-label="Close editor" title="Close editor" className="inline-flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+          <button type="button" onClick={() => void resetEditor()} aria-label="Close editor" title="Close editor" className="inline-flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 transition hover:bg-slate-100"><X className="h-5 w-5" /></button>
+          <div className="hidden h-8 w-8 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-[11px] font-black text-white shadow sm:grid">AJN</div>
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-black">{committedEditorFileName}</p>
-            <p className="truncate text-[10px] font-bold text-slate-400">{pages.length ? `${pages.length} page${pages.length === 1 ? "" : "s"}` : uploadStage}{savedAt ? " • saved on this device" : ""}</p>
+            <p className="truncate text-sm font-bold">{committedEditorFileName}</p>
+            <p className="truncate text-[11px] font-medium text-slate-400">{busy ? <span className="inline-flex items-center gap-1 text-blue-600"><Loader2 className="h-3 w-3 animate-spin" /> Working…</span> : savedAt ? "Saved on this device" : pages.length ? `${pages.length} page${pages.length === 1 ? "" : "s"}` : uploadStage}</p>
           </div>
           {!pdfEngineReady && <button type="button" data-ajn-retry-editor-engine="true" onClick={retryEditorEngine} disabled={loading} className="inline-flex h-9 items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 text-[10px] font-black text-amber-800 hover:bg-amber-100 disabled:opacity-50">{loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />} Retry</button>}
           <ToolbarButton title="Undo (Ctrl+Z)" disabled={!history.length} onClick={undo}><Undo2 className="h-4 w-4" /></ToolbarButton>
           <ToolbarButton title="Redo (Ctrl+Y)" disabled={!future.length} onClick={redo}><Redo2 className="h-4 w-4" /></ToolbarButton>
-          <button type="button" aria-label="Download PDF" data-ajn-download-pdf="true" disabled={exporting || loading || !canvasPreviewReady || !pdfEngineReady} onClick={() => void exportPdf()} className="inline-flex h-10 items-center gap-2 rounded-xl bg-blue-600 px-3 text-xs font-black text-white shadow-sm hover:bg-blue-700 disabled:opacity-50 sm:px-4">{exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}<span className="hidden sm:inline">Download PDF</span><span className="sm:hidden">Save</span></button>
+          <button type="button" aria-label="Download PDF" data-ajn-download-pdf="true" disabled={exporting || loading || !canvasPreviewReady || !pdfEngineReady} onClick={requestExport} className="inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-b from-blue-500 to-blue-600 px-3 text-xs font-bold text-white shadow-[0_8px_20px_rgba(37,99,235,.28)] transition hover:brightness-110 active:scale-[.98] disabled:opacity-50 sm:px-4">{exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}<span className="hidden sm:inline">Download PDF</span><span className="sm:hidden">Save</span></button>
         </div>
-        <div className="flex items-center gap-1 overflow-x-auto border-t border-slate-100 px-2 py-1.5 [scrollbar-width:none] sm:px-4" role="toolbar" aria-label="Editing tools">
-          <ToolbarButton title="Select and edit text" active={mode === "select"} onClick={() => setMode("select")}><MousePointer2 className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Add text" active={mode === "text"} onClick={() => setMode("text")}><Type className="h-4 w-4" /><span className="hidden md:inline">Text</span></ToolbarButton>
-          <ToolbarButton title={ocrBusy ? "Stop OCR" : "Scan page (OCR) to edit scanned text"} disabled={activeSourceIndex === undefined} onClick={() => { if (ocrBusy) cancelOcr(); else void scanCurrentPage(); }}>{ocrBusy ? <X className="h-4 w-4" /> : <ScanText className="h-4 w-4" />}<span className="hidden md:inline">{ocrBusy ? "Stop" : "Scan"}</span></ToolbarButton>
-          <ToolbarButton title="Make all text on this page editable" disabled={loading || ocrBusy} onClick={() => void bulkMakeEditable("page")}><Layers3 className="h-4 w-4" /><span className="hidden lg:inline">Page text</span></ToolbarButton>
-          <ToolbarButton title="Find and replace (Ctrl+F)" active={searchOpen} onClick={() => setSearchOpen((current) => !current)}><Search className="h-4 w-4" /></ToolbarButton>
-          <span className="mx-1 h-6 w-px shrink-0 bg-slate-200" />
-          <ToolbarButton title="White-out (removes the text underneath)" active={mode === "whiteout"} onClick={() => setMode("whiteout")}><Eraser className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Secure redact area" active={mode === "redact"} onClick={() => setMode("redact")}><ShieldCheck className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Highlight" active={mode === "highlight"} onClick={() => setMode("highlight")}><Highlighter className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Rectangle" active={mode === "rect"} onClick={() => setMode("rect")}><Square className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Ellipse" active={mode === "ellipse"} onClick={() => setMode("ellipse")}><Circle className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Add link area" active={mode === "link"} onClick={() => setMode("link")}><Link2 className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title={selectedObject?.type === "image" ? "Replace selected image" : "Insert image"} onClick={() => imageInputRef.current?.click()}><ImagePlus className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Draw signature" onClick={() => setSignatureOpen(true)}><PenTool className="h-4 w-4" /></ToolbarButton>
-          <span className="mx-1 h-6 w-px shrink-0 bg-slate-200" />
-          <ToolbarButton title="Copy selected" disabled={!selectedObject} onClick={copySelected}><Copy className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Delete selected" disabled={!selectedIds.length} onClick={deleteSelected}><Trash2 className="h-4 w-4" /></ToolbarButton>
-          <ToolbarButton title="Zoom out" onClick={() => setZoom((current) => Math.max(0.3, current - 0.1))}><ZoomOut className="h-4 w-4" /></ToolbarButton>
-          <span className="min-w-11 shrink-0 text-center text-[11px] font-black text-slate-600">{Math.round(zoom * 100)}%</span>
-          <ToolbarButton title="Zoom in" onClick={() => setZoom((current) => Math.min(2.6, current + 0.1))}><ZoomIn className="h-4 w-4" /></ToolbarButton>
-          <span className="flex-1" />
-          <ToolbarButton title={panelVisible ? "Hide options panel" : "Show options: OCR language, text style, page tools"} active={panelVisible} onClick={() => { if (selectedObject) clearSelection(); setPanelOpen((open) => !(open || Boolean(selectedObject))); }}><Layers3 className="h-4 w-4" /><span className="lg:hidden">Options</span><span className="hidden lg:inline">Panel</span></ToolbarButton>
-        </div>
-        {searchOpen && <div className="border-t border-slate-100 bg-slate-50 px-3 py-2 sm:px-4">
-          <div className="flex flex-wrap items-center gap-2"><input autoFocus value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Find text…" aria-label="Find text" className="h-9 min-w-[140px] flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold outline-none focus:border-blue-400" /><input value={replaceValue} onChange={(event) => setReplaceValue(event.target.value)} placeholder="Replace with…" aria-label="Replace with" className="h-9 min-w-[140px] flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold outline-none focus:border-blue-400" /><span className="text-xs font-black text-slate-500">{searchResults.length} found</span><button type="button" disabled={!searchQuery.trim() || loading} onClick={() => void replaceAllMatches()} className="h-9 rounded-xl bg-blue-600 px-4 text-xs font-black text-white disabled:opacity-40">Replace all</button></div>
-          <div className="mt-2 flex max-w-full gap-1 overflow-x-auto">{searchResults.slice(0, 20).map(({ pageId, hit }, index) => <button key={`${pageId}-${hit.id}`} type="button" onClick={() => { setActivePageId(pageId); window.setTimeout(() => void replaceTextHit(hit, pageId), 0); }} className="whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-black text-slate-600 hover:border-blue-300 hover:text-blue-700">{index + 1}. {hit.text.slice(0, 26)}</button>)}</div>
+        <div className="hidden items-center gap-1 overflow-x-auto border-t border-slate-100/80 px-4 py-1.5 [scrollbar-width:none] lg:flex" role="toolbar" aria-label="Editing tools">{toolsRow}</div>
+        {searchOpen && <div className="border-t border-slate-100 bg-slate-50/80 px-3 py-2 sm:px-4">
+          <div className="flex flex-wrap items-center gap-2"><input autoFocus value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Find text…" aria-label="Find text" className="h-9 min-w-[140px] flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold outline-none focus:border-blue-400" /><input value={replaceValue} onChange={(event) => setReplaceValue(event.target.value)} placeholder="Replace with…" aria-label="Replace with" className="h-9 min-w-[140px] flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold outline-none focus:border-blue-400" /><span className="text-xs font-bold text-slate-500">{searchResults.length} found</span><button type="button" disabled={!searchQuery.trim() || loading} onClick={() => void replaceAllMatches()} className="h-9 rounded-xl bg-blue-600 px-4 text-xs font-bold text-white disabled:opacity-40">Replace all</button></div>
+          <div className="mt-2 flex max-w-full gap-1 overflow-x-auto">{searchResults.slice(0, 20).map(({ pageId, hit }, index) => <button key={`${pageId}-${hit.id}`} type="button" onClick={() => { setActivePageId(pageId); window.setTimeout(() => void replaceTextHit(hit, pageId), 0); }} className="whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-bold text-slate-600 hover:border-blue-300 hover:text-blue-700">{index + 1}. {hit.text.slice(0, 26)}</button>)}</div>
         </div>}
-        {lastExport && !exporting && <div className="flex flex-wrap items-center gap-2 border-t border-emerald-100 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 sm:px-4" data-ajn-export-done="true"><Save className="h-4 w-4" /><span className="min-w-0 flex-1 truncate">Saved {lastExport.filename}. Keep editing, or close the editor.</span><button type="button" onClick={() => void downloadBlob(lastExport.blob, lastExport.filename)} className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-[11px] font-black">Download again</button><button type="button" onClick={() => setLastExport(null)} aria-label="Dismiss" className="rounded-lg p-1 hover:bg-emerald-100"><X className="h-4 w-4" /></button></div>}
+        {lastExport && !exporting && <div className="flex flex-wrap items-center gap-2 border-t border-emerald-100 bg-emerald-50/90 px-3 py-2 text-xs font-semibold text-emerald-900 sm:px-4" data-ajn-export-done="true"><Save className="h-4 w-4" /><span className="min-w-0 flex-1 truncate">Saved {lastExport.filename}</span><button type="button" onClick={() => void downloadBlob(lastExport.blob, lastExport.filename)} className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-[11px] font-bold">Download again</button><button type="button" onClick={() => setLastExport(null)} aria-label="Dismiss" className="rounded-lg p-1 hover:bg-emerald-100"><X className="h-4 w-4" /></button></div>}
       </header>
 
-      <div className="relative grid min-h-0 flex-1 lg:grid-cols-[170px_minmax(0,1fr)_320px]">
-        <aside className="hidden min-h-0 overflow-y-auto border-r border-slate-200 bg-white p-3 lg:block" aria-label="Pages">
-          <div className="flex items-center justify-between"><p className="text-xs font-black uppercase tracking-[.12em] text-slate-500">Pages</p><span className="rounded-lg bg-slate-100 px-2 py-1 text-[10px] font-black">{pages.length}</span></div>
-          <div className="mt-3 space-y-2 pr-1">{pages.map((page, index) => <button key={page.instanceId} type="button" onClick={() => { setActivePageId(page.instanceId); clearSelection(); }} className={`w-full rounded-2xl border p-2 text-left transition ${activePage?.instanceId === page.instanceId ? "border-blue-500 bg-blue-50 shadow-sm" : "border-slate-200 bg-white hover:border-blue-200"}`}><div className="aspect-[.72] overflow-hidden rounded-lg bg-slate-100">{thumbnails[page.sourceIndex] ? <img src={thumbnails[page.sourceIndex]} alt="" className="h-full w-full object-contain" /> : <div className="grid h-full place-items-center text-[10px] font-black text-slate-400">Page</div>}</div><div className="mt-2 flex items-center justify-between"><span className="text-[10px] font-black">Page {index + 1}</span>{!(textHits[page.sourceIndex] ?? []).length ? <span className="rounded bg-amber-100 px-1 text-[8px] font-black text-amber-700">SCAN</span> : (textHits[page.sourceIndex] ?? []).some((hit) => hit.ocr) ? <span className="rounded bg-violet-100 px-1 text-[8px] font-black text-violet-700">OCR</span> : null}</div></button>)}</div>
+      <div className="relative grid min-h-0 flex-1 lg:grid-cols-[150px_minmax(0,1fr)_316px]">
+        <aside className="hidden min-h-0 overflow-y-auto border-r border-white/60 bg-white/70 p-3 backdrop-blur lg:block" aria-label="Pages">
+          <div className="space-y-2">{pages.map((page, index) => <button key={page.instanceId} type="button" onClick={() => { setActivePageId(page.instanceId); clearSelection(); }} className={`w-full rounded-2xl border p-1.5 text-left transition ${activePage?.instanceId === page.instanceId ? "border-blue-500 bg-blue-50 shadow-sm" : "border-transparent hover:border-slate-200 hover:bg-white"}`}><div className="aspect-[.72] overflow-hidden rounded-lg bg-white shadow-sm">{thumbnails[page.sourceIndex] ? <img src={thumbnails[page.sourceIndex]} alt="" loading="lazy" className="h-full w-full object-contain" /> : <div className="h-full w-full animate-pulse bg-slate-100" />}</div><div className="mt-1 flex items-center justify-between px-0.5"><span className="text-[10px] font-bold text-slate-500">{index + 1}</span>{!(textHits[page.sourceIndex] ?? []).length ? <span className="rounded bg-amber-100 px-1 text-[8px] font-black text-amber-700">SCAN</span> : (textHits[page.sourceIndex] ?? []).some((hit) => hit.ocr) ? <span className="rounded bg-violet-100 px-1 text-[8px] font-black text-violet-700">OCR</span> : null}</div></button>)}</div>
         </aside>
 
-        <section ref={viewportRef} className="min-h-0 min-w-0 overflow-auto p-3 sm:p-6" aria-label="Page">
+        <section ref={viewportRef} className="relative min-h-0 min-w-0 touch-pan-x touch-pan-y overflow-auto p-3 pb-28 sm:p-6 lg:pb-6" aria-label="Page">
           <div className="mx-auto w-max">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-1 rounded-2xl border border-slate-200 bg-white px-2 py-1.5 shadow-sm" style={{ width: frameWidth }}>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-1 rounded-2xl border border-white/70 bg-white/80 px-2 py-1.5 shadow-sm backdrop-blur" style={{ width: frameWidth }}>
               <div className="flex items-center gap-1">
                 <ToolbarButton title="Previous page" disabled={activePageIndex <= 0} onClick={() => goToPage(-1)}><ChevronUp className="h-4 w-4 -rotate-90" /></ToolbarButton>
-                <span className="min-w-[64px] text-center text-[11px] font-black text-slate-600">{activePageIndex >= 0 ? `${activePageIndex + 1} / ${pages.length}` : ""}</span>
+                <span className="min-w-[56px] text-center text-[11px] font-bold text-slate-600">{activePageIndex >= 0 ? `${activePageIndex + 1} / ${pages.length}` : ""}</span>
                 <ToolbarButton title="Next page" disabled={activePageIndex < 0 || activePageIndex >= pages.length - 1} onClick={() => goToPage(1)}><ChevronDown className="h-4 w-4 -rotate-90" /></ToolbarButton>
               </div>
-              <div className="flex items-center gap-1"><ToolbarButton title="Move page earlier" disabled={activePageIndex <= 0} onClick={() => movePage(-1)}><ChevronUp className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Move page later" disabled={activePageIndex >= pages.length - 1} onClick={() => movePage(1)}><ChevronDown className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Duplicate page" onClick={duplicatePage}><Plus className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Rotate page left" onClick={() => rotatePage(-90)}><RotateCcw className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Rotate page right" onClick={() => rotatePage(90)}><RotateCw className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Delete page" disabled={pages.length <= 1} onClick={deletePage}><Trash2 className="h-4 w-4" /></ToolbarButton></div>
-              <label className="hidden items-center gap-1 text-[10px] font-black text-slate-500 sm:flex"><input type="checkbox" checked={showImageHits} onChange={(event) => setShowImageHits(event.target.checked)} /> Edit existing images</label>
+              <div className="flex items-center gap-1"><ToolbarButton title="Move page earlier" disabled={activePageIndex <= 0} onClick={() => movePage(-1)}><ChevronUp className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Move page later" disabled={activePageIndex >= pages.length - 1} onClick={() => movePage(1)}><ChevronDown className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Duplicate page" onClick={duplicatePage}><Plus className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Insert blank page" onClick={insertBlankPage}><FilePlus2 className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Insert pages from another PDF" onClick={() => insertPdfInputRef.current?.click()}><FileUp className="h-4 w-4" /></ToolbarButton><input ref={insertPdfInputRef} type="file" accept="application/pdf,.pdf" className="hidden" aria-label="Insert pages from PDF" onChange={(event) => { insertPagesFromPdf(event.target.files?.[0]); event.target.value = ""; }} /><ToolbarButton title="Rotate page left" onClick={() => rotatePage(-90)}><RotateCcw className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Rotate page right" onClick={() => rotatePage(90)}><RotateCw className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Delete page" disabled={pages.length <= 1} onClick={deletePage}><Trash2 className="h-4 w-4" /></ToolbarButton></div>
+              <label className="hidden items-center gap-1 text-[10px] font-bold text-slate-500 sm:flex"><input type="checkbox" checked={showImageHits} onChange={(event) => setShowImageHits(event.target.checked)} /> Edit images</label>
             </div>
 
+            {activeSourceIndex !== undefined && sidewaysSources[activeSourceIndex] && !(textHits[activeSourceIndex] ?? []).length && !objects.some((item) => item.pageInstanceId === activePage?.instanceId) && <div data-ajn-sideways="true" className="mb-3 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50/95 px-3 py-2 text-xs font-semibold text-amber-900 shadow-sm" style={{ width: frameWidth }}>
+              <RotateCw className="h-4 w-4 shrink-0" />
+              <span className="min-w-0 flex-1">{viewRotation % 180 ? "This scan is stored sideways. Straighten it so its text can be recognized and edited." : "This page looks sideways. Turn it upright to read and edit its text."}</span>
+              {viewRotation % 180 ? <button type="button" onClick={() => straightenPage(viewRotation)} className="rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-black text-white hover:bg-amber-700">Straighten</button> : <>
+                <button type="button" onClick={() => straightenPage(viewRotation + 270)} className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-black hover:bg-amber-100"><RotateCcw className="h-3.5 w-3.5" />Turn left</button>
+                <button type="button" onClick={() => straightenPage(viewRotation + 90)} className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-black hover:bg-amber-100"><RotateCw className="h-3.5 w-3.5" />Turn right</button>
+              </>}
+              <button type="button" aria-label="Dismiss" onClick={() => setSidewaysSources((current) => ({ ...current, [activeSourceIndex]: false }))} className="rounded-lg p-1 hover:bg-amber-100"><X className="h-4 w-4" /></button>
+            </div>}
+
             <div data-ajn-page-frame style={{ position: "relative", width: (viewRotation % 180 ? pageSize.height : pageSize.width) * zoom, height: (viewRotation % 180 ? pageSize.width : pageSize.height) * zoom }}>
-            <div ref={pageSurfaceRef} onPointerDown={beginSurfaceAction} onPointerMove={moveSurfaceAction} onPointerLeave={() => { if (!dragDraft) setHoveredTextHitId(null); }} onPointerUp={endSurfaceAction} onPointerCancel={() => setDragDraft(null)} className={`relative overflow-hidden bg-white shadow-[0_25px_70px_rgba(15,23,42,.22)] ${mode === "text" ? "cursor-text" : mode === "select" ? "cursor-default" : "cursor-crosshair"}`} style={{ width: pageSize.width * zoom, height: pageSize.height * zoom, transformOrigin: "0 0", transform: viewRotation === 90 ? `translateX(${pageSize.height * zoom}px) rotate(90deg)` : viewRotation === 180 ? `translate(${pageSize.width * zoom}px, ${pageSize.height * zoom}px) rotate(180deg)` : viewRotation === 270 ? `translateY(${pageSize.width * zoom}px) rotate(270deg)` : undefined }}>
+            <div ref={pageSurfaceRef} onPointerDown={beginSurfaceAction} onPointerMove={moveSurfaceAction} onPointerLeave={() => { if (!dragDraft) setHoveredTextHitId(null); }} onPointerUp={endSurfaceAction} onPointerCancel={() => { setDragDraft(null); if (inkDraft) finishInk(); }} className={`relative overflow-hidden bg-white ${mode === "draw" ? "touch-none" : ""} shadow-[0_25px_70px_rgba(15,23,42,.22)] ${mode === "text" ? "cursor-text" : mode === "select" ? "cursor-default" : "cursor-crosshair"}`} style={{ width: pageSize.width * zoom, height: pageSize.height * zoom, transformOrigin: "0 0", transform: viewRotation === 90 ? `translateX(${pageSize.height * zoom}px) rotate(90deg)` : viewRotation === 180 ? `translate(${pageSize.width * zoom}px, ${pageSize.height * zoom}px) rotate(180deg)` : viewRotation === 270 ? `translateY(${pageSize.width * zoom}px) rotate(270deg)` : undefined }}>
               <canvas ref={canvasRef} data-ajn-pdf-preview-canvas="true" className={`absolute inset-0 z-[2] h-full w-full transition-opacity ${canvasPreviewReady ? "opacity-100" : "pointer-events-none opacity-0"}`} />
               {previewRendering && <div data-ajn-preview-loading="true" className="pointer-events-none absolute left-1/2 top-3 z-[95] -translate-x-1/2"><div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-white/95 px-4 py-2 text-center shadow-lg backdrop-blur"><Loader2 className="h-4 w-4 animate-spin text-blue-600" /><p className="text-[10px] font-black text-slate-700">Rendering page…</p></div></div>}
               {previewError && !previewRendering && <div data-ajn-preview-error="true" className="absolute left-1/2 top-14 z-[96] w-[min(92%,460px)] -translate-x-1/2"><div className="rounded-2xl border border-red-200 bg-red-50/95 p-4 text-center shadow-lg backdrop-blur"><p className="text-xs font-black text-red-800">This page could not be displayed</p><p className="mt-1 text-[10px] font-semibold leading-4 text-red-700">{previewError}</p><button type="button" onClick={(event) => { event.stopPropagation(); setError(""); setPreviewError(""); setPreviewRenderNonce((value) => value + 1); }} className="pointer-events-auto mt-3 rounded-xl bg-red-700 px-4 py-2 text-[10px] font-black text-white hover:bg-red-800">Retry editable preview</button></div></div>}
@@ -3260,48 +3928,129 @@ export default function PdfEditor({ initialFile, restore, onClose }: PdfEditorPr
               })}
               {mode === "select" && showImageHits && currentImageHits.filter((hit) => !convertedSourceIds.has(hit.id)).map((hit) => <button key={hit.id} type="button" title="Edit existing image" aria-label="Edit existing image" onClick={(event) => { event.stopPropagation(); void replaceImageHit(hit); }} className="absolute z-[11] border border-dashed border-emerald-500 bg-emerald-300/5 hover:bg-emerald-300/15" style={{ left: hit.x * zoom, top: (pageSize.height - hit.y - hit.height) * zoom, width: hit.width * zoom, height: hit.height * zoom }} />)}
               {pageObjects.map(renderObject)}
-              {draftRect && <div className={`pointer-events-none absolute z-50 border-2 border-dashed ${mode === "redact" ? "border-red-600 bg-black/20" : mode === "link" ? "border-cyan-500 bg-cyan-100/20" : "border-blue-500 bg-blue-100/20"}`} style={draftRect} />}
+              {guides?.x !== undefined && <div data-ajn-guide="x" className="pointer-events-none absolute inset-y-0 z-[90] w-px bg-fuchsia-500" style={{ left: guides.x * zoom }} />}
+              {guides?.y !== undefined && <div data-ajn-guide="y" className="pointer-events-none absolute inset-x-0 z-[90] h-px bg-fuchsia-500" style={{ top: (pageSize.height - guides.y) * zoom }} />}
+              {inkDraft && inkDraft.length >= 2 && <svg data-ajn-ink-draft="true" className="pointer-events-none absolute inset-0 z-50 h-full w-full overflow-visible" viewBox={`0 0 ${pageSize.width} ${pageSize.height}`}><polyline points={inkDraft.map((value, index) => (index % 2 ? pageSize.height - value : value).toFixed(1)).join(" ")} fill="none" stroke={penColor} strokeWidth={penWidth} strokeLinecap="round" strokeLinejoin="round" /></svg>}
+              {draftRect && <div className={`pointer-events-none absolute z-50 border-2 border-dashed ${mode === "redact" ? "border-red-600 bg-black/20" : mode === "ocrRegion" ? "border-violet-500 bg-violet-100/25" : mode === "link" ? "border-cyan-500 bg-cyan-100/20" : "border-blue-500 bg-blue-100/20"}`} style={draftRect} />}
             </div>
             </div>
-            <p className="mt-3 text-[10px] font-bold leading-4 text-slate-500" style={{ width: frameWidth }}>Tap any text to edit it. Blue = PDF text • violet = scanned (OCR) text • cyan = table cells. Scanned page? Tap <b>Scan</b> first.</p>
           </div>
+          {floatPos && (textFormatBar || imageBar) && <div className="absolute z-[120] hidden animate-[ajnPop_.14s_ease-out] rounded-2xl border border-white/70 bg-white/90 p-1.5 shadow-[0_14px_40px_rgba(15,23,42,.18)] backdrop-blur-xl lg:block" style={{ left: floatPos.left, top: floatPos.top }}>{textFormatBar ?? imageBar}</div>}
         </section>
 
-        <aside className={`${panelVisible ? "fixed inset-x-0 bottom-0 z-[110] max-h-[52vh] rounded-t-3xl border-t shadow-[0_-18px_50px_rgba(15,23,42,.18)]" : "hidden"} overflow-y-auto border-slate-200 bg-white p-4 lg:static lg:z-auto lg:block lg:max-h-none lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none`} aria-label="Options">
-          <div className="sticky -top-4 z-10 -mx-4 -mt-4 mb-1 flex items-center justify-between border-b border-slate-100 bg-white px-4 py-3"><div><p className="text-xs font-black uppercase tracking-[.12em] text-slate-500">{selectedObject ? "Edit selection" : "Options"}</p><p className="mt-0.5 text-[10px] font-bold text-slate-400">{selectedIds.length > 1 ? `${selectedIds.length} objects selected` : selectedObject ? selectedObject.type : "OCR, search, redaction"}</p></div><button type="button" aria-label="Close panel" onClick={() => { clearSelection(); setPanelOpen(false); }} className="rounded-lg p-2 hover:bg-slate-100 lg:hidden"><X className="h-4 w-4" /></button>{selectedIds.length > 0 && <button type="button" aria-label="Clear selection" onClick={clearSelection} className="hidden rounded-lg p-2 hover:bg-slate-100 lg:block"><X className="h-4 w-4" /></button>}</div>
+        <aside className={`${panelVisible ? "fixed inset-x-0 bottom-0 z-[125] max-h-[60vh] animate-[ajnSheet_.18s_ease-out] rounded-t-3xl border-t shadow-[0_-18px_50px_rgba(15,23,42,.18)]" : "hidden"} overflow-y-auto border-slate-200 bg-white/95 p-4 backdrop-blur-xl lg:static lg:z-auto lg:block lg:max-h-none lg:animate-none lg:rounded-none lg:border-l lg:border-t-0 lg:border-white/60 lg:bg-white/75 lg:shadow-none`} aria-label="Options">
+          <div className="sticky -top-4 z-10 -mx-4 -mt-4 mb-3 flex items-center justify-between border-b border-slate-100 bg-white/90 px-4 py-3 backdrop-blur"><p className="text-xs font-bold uppercase tracking-[.12em] text-slate-500">{selectedText ? "Text" : selectedImage ? "Image" : selectedObject?.type === "ink" ? "Drawing" : selectedObject?.type === "note" ? "Comment" : selectedObject?.type === "link" ? "Link" : selectedObject?.type === "redact" ? "Redaction" : selectedObject ? "Shape" : mode === "draw" ? "Pen" : "Document"}</p><button type="button" aria-label="Close panel" onClick={() => setPanelOpen(false)} className="rounded-lg p-2 hover:bg-slate-100 lg:hidden"><X className="h-4 w-4" /></button>{selectedIds.length > 0 && <button type="button" aria-label="Clear selection" onClick={clearSelection} className="hidden rounded-lg p-2 hover:bg-slate-100 lg:block"><X className="h-4 w-4" /></button>}</div>
 
-          {!selectedObject && <div className="mt-5 space-y-3">
-            <div className="rounded-2xl border border-blue-100 bg-blue-50 p-4"><p className="text-sm font-black text-blue-950">Full text editing</p><p className="mt-2 text-xs font-medium leading-5 text-blue-800">Scanned page backgrounds stay fixed so they cannot block text interaction. OCR runs automatically for scan-like pages and can always be forced with <b>Scan current page</b>. If OCR confidence is weak, AJN PDF leaves the replacement blank instead of showing garbage characters. Click the violet region and type the replacement. OCR replacements sample the original ink/background color and estimate the closest browser font and size. Use <b>Page text</b>/<b>All text</b> only for recognized/native text. Use Add text to place new words anywhere on the scan.</p></div>
-            <div className="rounded-2xl border border-violet-100 bg-violet-50 p-4"><div className="flex items-center justify-between gap-2"><div><p className="text-sm font-black text-violet-950">OCR image text</p><p className="mt-0.5 max-w-[190px] text-[10px] font-black leading-4 text-violet-600">{ocrBusy ? status || "Preparing OCR…" : currentOcrHits.length ? `${currentOcrHits.length} editable OCR box${currentOcrHits.length === 1 ? "" : "es"} ready` : "Not scanned yet"}</p></div><select value={ocrLanguage} disabled={ocrBusy} onChange={(event) => setOcrLanguage(event.target.value as OcrLanguage)} className="rounded-lg border border-violet-200 bg-white px-2 py-1 text-[10px] font-black">{OCR_LANGUAGES.map((language) => <option key={language.value} value={language.value}>{language.label}</option>)}</select></div>{ocrBusy ? <button type="button" onClick={cancelOcr} className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-3 py-2.5 text-[11px] font-black text-white shadow-sm"><X className="h-4 w-4" /> Stop OCR</button> : <button type="button" disabled={activeSourceIndex === undefined} onClick={() => void scanCurrentPage()} className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-violet-700 px-3 py-2.5 text-[11px] font-black text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-50"><ScanText className="h-4 w-4" /> Scan current page for editable text</button>}<div className="mt-2 grid grid-cols-3 gap-2"><button type="button" disabled={ocrBusy} onClick={() => void scanCurrentPage("word")} className={`rounded-xl border px-2 py-2 text-[10px] font-black disabled:opacity-50 ${ocrGranularity === "word" ? "border-violet-500 bg-violet-600 text-white" : "border-violet-200 bg-white text-violet-800"}`}>Scan + Word editing</button><button type="button" disabled={ocrBusy} onClick={() => void scanCurrentPage("line")} className={`rounded-xl border px-2 py-2 text-[10px] font-black disabled:opacity-50 ${ocrGranularity === "line" ? "border-violet-500 bg-violet-600 text-white" : "border-violet-200 bg-white text-violet-800"}`}>Scan + Line editing</button><button type="button" disabled={ocrBusy} onClick={() => void scanCurrentPage("table")} className={`rounded-xl border px-2 py-2 text-[10px] font-black disabled:opacity-50 ${ocrGranularity === "table" ? "border-cyan-600 bg-cyan-600 text-white" : "border-cyan-200 bg-white text-cyan-800"}`}><span className="inline-flex items-center gap-1"><Table2 className="h-3.5 w-3.5" /> Scan + Table editing</span></button></div><div className="mt-2 grid grid-cols-2 gap-2"><button type="button" disabled={ocrBusy || loading || !currentOcrHits.some((hit) => hit.text && !hit.visualFallback && !convertedSourceIds.has(hit.id))} onClick={() => void makeDetectedScanTextEditable(false)} className="rounded-xl border border-violet-200 bg-white px-2 py-2 text-[10px] font-black text-violet-800 disabled:opacity-40">Make scan text editable</button><button type="button" disabled={ocrBusy || loading || !currentTableHits.some((hit) => hit.text && !hit.visualFallback && !convertedSourceIds.has(hit.id))} onClick={() => void makeDetectedScanTextEditable(true)} className="rounded-xl border border-cyan-200 bg-cyan-50 px-2 py-2 text-[10px] font-black text-cyan-800 disabled:opacity-40">Make table text editable</button></div><button type="button" disabled={ocrBusy || !uniqueSourceIndexes.length} onClick={() => void scanAllPages()} className="mt-2 w-full rounded-xl border border-violet-200 bg-white px-3 py-2 text-[10px] font-black text-violet-800 disabled:opacity-50">Scan all pages</button>{currentTableCells.length > 0 && <label className="mt-2 flex items-center gap-2 rounded-xl border border-cyan-100 bg-cyan-50 px-3 py-2 text-[10px] font-black text-cyan-800"><input type="checkbox" checked={showTableGuides} onChange={(event) => setShowTableGuides(event.target.checked)} /> Show {currentTableCells.length} detected table cell{currentTableCells.length === 1 ? "" : "s"}</label>}<p className="mt-2 text-xs font-medium leading-5 text-violet-800">Word mode edits individual OCR words. Table mode detects long grid rules, removes only those rules for recognition, groups recognized words into editable cells, and keeps unread cell regions available for manual replacement. Use Make scan/table text editable to convert recognized content in one batch. OCR script loading has a 12-second watchdog, worker startup has a 45-second watchdog, recognition has a 90-second watchdog, and Stop OCR remains available.</p></div>
-            <label className="flex items-start gap-3 rounded-2xl border border-emerald-100 bg-emerald-50 p-4"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={makeSearchable} onChange={(event) => setMakeSearchable(event.target.checked)} /><span><span className="block text-sm font-black text-emerald-950">Make scanned pages searchable</span><span className="mt-1 block text-xs font-medium leading-5 text-emerald-800">After you scan a page, the recognized words are added as invisible text on download, so you can search and copy them.</span></span></label>
-            <div className="rounded-2xl border border-red-100 bg-red-50 p-4"><p className="text-sm font-black text-red-950">Secure redaction</p><p className="mt-2 text-xs font-medium leading-5 text-red-800">Redact rasterizes only affected pages during export and burns the black regions into the page image. This removes recoverable underlying text from those page objects, but that page loses searchable/vector content.</p></div>
+          {!selectedObject && <div className="space-y-4">
+            <div className="space-y-2" data-ajn-ocr-panel="true">
+              <div className="flex items-center justify-between">{label("Scan (OCR)")}<span className="text-[11px] font-semibold text-violet-600">{ocrBusy ? "Recognizing…" : currentOcrHits.length ? `${currentOcrHits.length} words` : ""}</span></div>
+              <select value={ocrLanguage} disabled={ocrBusy} onChange={(event) => setOcrLanguage(event.target.value as OcrLanguage)} aria-label="OCR language" className="h-10 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold">{OCR_LANGUAGES.map((language) => <option key={language.value} value={language.value}>{language.label}</option>)}</select>
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">{(["word", "line", "table"] as const).map((granularity) => <button key={granularity} type="button" disabled={ocrBusy} onClick={() => void scanCurrentPage(granularity)} aria-label={granularity === "table" ? "Scan + Table editing" : `Scan + ${granularity === "word" ? "Word" : "Line"} editing`} className={`rounded-lg py-1.5 text-xs font-bold capitalize transition disabled:opacity-50 ${ocrGranularity === granularity ? "bg-white text-violet-700 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}>{granularity === "word" ? "Words" : granularity === "line" ? "Lines" : "Table"}</button>)}</div>
+              <div className="grid grid-cols-2 gap-2">{ocrBusy ? <button type="button" onClick={cancelOcr} className="col-span-2 rounded-xl bg-red-600 py-2 text-xs font-bold text-white">Stop</button> : <><button type="button" disabled={activeSourceIndex === undefined} onClick={() => void scanCurrentPage()} className="rounded-xl bg-violet-600 py-2 text-xs font-bold text-white shadow-sm hover:bg-violet-700 disabled:opacity-50">Scan page</button><button type="button" disabled={!uniqueSourceIndexes.length} onClick={() => void scanAllPages()} className="rounded-xl border border-violet-200 bg-white py-2 text-xs font-bold text-violet-700 disabled:opacity-50">Scan all</button></>}</div>
+              {currentOcrHits.some((hit) => hit.text && !hit.visualFallback && !convertedSourceIds.has(hit.id)) && <button type="button" disabled={ocrBusy || loading} onClick={() => void makeDetectedScanTextEditable(false)} className="w-full rounded-xl border border-violet-200 bg-violet-50 py-2 text-xs font-bold text-violet-800 disabled:opacity-40">Make all scanned words editable</button>}
+              {currentTableCells.length > 0 && <label className="flex items-center gap-2 text-xs font-semibold text-cyan-800"><input type="checkbox" checked={showTableGuides} onChange={(event) => setShowTableGuides(event.target.checked)} /> Show {currentTableCells.length} table cells</label>}
+              <p className="text-[11px] text-slate-400">Confidence shown per word on hover. Check important numbers.</p>
+            </div>
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={makeSearchable} onChange={(event) => setMakeSearchable(event.target.checked)} /> Make scanned pages searchable</label>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">{label("Smart assist")}<button type="button" onClick={() => setDocumentIssues(runDocumentCheck())} className="text-[11px] font-bold text-blue-600 hover:underline">Check document</button></div>
+              {documentIssues && (documentIssues.length ? <div className="space-y-1">{documentIssues.slice(0, 12).map((issue) => <button key={issue.id} type="button" onClick={() => { setActivePageId(issue.pageId); selectOnly(issue.objectId); }} className="flex w-full items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-left text-[11px] font-semibold text-amber-900"><span className="rounded bg-amber-200 px-1 text-[9px]">P{issue.page}</span><span className="truncate">{issue.label}</span></button>)}</div> : <p className="rounded-xl bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">No formatting problems found</p>)}
+            </div>
           </div>}
 
-          {selectedObject?.type === "text" && <div className="mt-5 space-y-4">
-            <div className={`rounded-2xl border p-3 ${selectedObject.source === "ocr" ? "border-violet-200 bg-violet-50" : selectedObject.source === "replacement" ? "border-emerald-200 bg-emerald-50" : "border-blue-200 bg-blue-50"}`}><div className="flex items-center justify-between gap-2"><span className="text-[10px] font-black uppercase tracking-wider text-slate-600">Text source</span><span className="rounded-lg bg-slate-900 px-2 py-1 text-[9px] font-black uppercase text-white">{selectedObject.source === "ocr" ? "Scanned (OCR)" : selectedObject.source === "replacement" ? "PDF text" : "New text"}</span></div><p className="mt-2 break-all text-xs font-black text-slate-900">{selectedObject.fontFamily}{selectedObject.bold ? " Bold" : ""}{selectedObject.italic ? " Italic" : ""}</p><p className="mt-1 text-[10px] font-semibold leading-4 text-slate-600">{selectedObject.source === "ocr" ? "Size, weight, color and serif/sans style are measured from the scan. Check the result before downloading." : selectedObject.source === "replacement" ? "The original words are deleted from the PDF on download and your text is written in the closest matching font." : "Added as real, searchable text."}</p></div>
-            {selectedObject.sourceHitId && <div data-ajn-style-match-panel="true" className={`rounded-2xl border p-3 ${selectedObject.autoStyle !== false ? "border-emerald-200 bg-emerald-50" : "border-slate-200 bg-slate-50"}`}><div className="flex items-center justify-between gap-2"><div><p className="text-[10px] font-black uppercase tracking-wider text-slate-600">Original style match</p><p className="mt-1 text-[10px] font-semibold text-slate-600">{selectedObject.autoStyle !== false ? "Automatic matching is ON while you type." : "Manual style override is active."}</p></div><span className={`rounded-lg px-2 py-1 text-[9px] font-black uppercase ${selectedObject.autoStyle !== false ? "bg-emerald-600 text-white" : "bg-slate-200 text-slate-700"}`}>{selectedObject.autoStyle !== false ? "AUTO" : "MANUAL"}</span></div><div className="mt-3 grid grid-cols-[32px_1fr] items-center gap-2"><span className="h-8 w-8 rounded-lg border border-black/10 shadow-inner" style={{ backgroundColor: selectedObject.color }} aria-label={`Matched text color ${selectedObject.color}`} /><div className="min-w-0"><p className="truncate text-xs font-black text-slate-900">{selectedObject.fontFamily} • {selectedObject.fontSize.toFixed(1)} pt</p><p className="text-[9px] font-bold text-slate-500">{selectedObject.bold ? "Bold" : "Regular"}{selectedObject.italic ? " • Italic" : ""} • width {(selectedObject.horizontalScale * 100).toFixed(0)}%{selectedObject.styleConfidence !== undefined ? ` • confidence ${Math.round(selectedObject.styleConfidence * 100)}%` : ""}</p></div></div><button type="button" disabled={loading || ocrBusy} onClick={() => void rematchSelectedTextStyle()} className="mt-3 w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-[10px] font-black text-emerald-700 hover:bg-emerald-50 disabled:opacity-40">Re-match font + size + color from original</button></div>}
-            <label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Text</span><textarea value={selectedObject.text} onFocus={() => rememberTextEditStart(selectedObject)} onChange={(event) => updateTextValue(selectedObject, event.target.value)} onBlur={() => finishTextEdit(selectedObject.id)} rows={4} className="mt-2 w-full rounded-xl border border-slate-200 p-3 text-sm font-semibold outline-none focus:border-blue-400" /></label>
-            <label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Font family</span><input value={selectedObject.fontFamily} onChange={(event) => updateObject(selectedObject.id, { fontFamily: event.target.value, loadedFontName: "", renderMode: "visual-match", autoStyle: false } as Partial<EditorObject>)} placeholder="Arial, Times New Roman…" className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label>
-            <div className="grid grid-cols-2 gap-3"><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Font size</span><input type="number" min={5} max={200} step={0.5} value={selectedObject.fontSize} onChange={(event) => updateObject(selectedObject.id, { fontSize: clamp(Number(event.target.value) || 12, 5, 200), matchedFontSize: clamp(Number(event.target.value) || 12, 5, 200), autoStyle: false } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Line spacing</span><input type="number" min={0.7} max={3} step={0.05} value={selectedObject.lineHeight} onChange={(event) => updateObject(selectedObject.id, { lineHeight: clamp(Number(event.target.value) || 1.2, 0.7, 3), autoStyle: false } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label></div>
-            <div className="grid grid-cols-2 gap-3"><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Letter spacing</span><input type="number" min={-5} max={20} step={0.25} value={selectedObject.letterSpacing} onChange={(event) => updateObject(selectedObject.id, { letterSpacing: clamp(Number(event.target.value) || 0, -5, 20), autoStyle: false } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Rotation</span><input type="number" min={-360} max={360} value={selectedObject.rotation} onChange={(event) => updateObject(selectedObject.id, { rotation: Number(event.target.value) || 0 } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label></div>
-            <div className="grid grid-cols-2 gap-3"><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Text color</span><input type="color" value={selectedObject.color} onChange={(event) => updateObject(selectedObject.id, { color: event.target.value, autoStyle: false } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 bg-white p-1" /></label><label><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Background</span><div className="mt-2 flex gap-1"><input type="color" value={selectedObject.background === "transparent" ? "#ffffff" : selectedObject.background} onChange={(event) => updateObject(selectedObject.id, { background: event.target.value } as Partial<EditorObject>)} className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-white p-1" /><button type="button" onClick={() => updateObject(selectedObject.id, { background: "transparent" } as Partial<EditorObject>)} className="rounded-xl border border-slate-200 px-2 text-[9px] font-black">None</button></div></label></div>
-            <div className="flex flex-wrap gap-1"><ToolbarButton title="Bold" active={selectedObject.bold} onClick={() => updateObject(selectedObject.id, { bold: !selectedObject.bold, autoStyle: false } as Partial<EditorObject>, true)}><Bold className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Italic" active={selectedObject.italic} onClick={() => updateObject(selectedObject.id, { italic: !selectedObject.italic, autoStyle: false } as Partial<EditorObject>, true)}><Italic className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Underline" active={selectedObject.underline} onClick={() => updateObject(selectedObject.id, { underline: !selectedObject.underline } as Partial<EditorObject>, true)}><Underline className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Align left" active={selectedObject.align === "left"} onClick={() => updateObject(selectedObject.id, { align: "left" } as Partial<EditorObject>, true)}><AlignLeft className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Align center" active={selectedObject.align === "center"} onClick={() => updateObject(selectedObject.id, { align: "center" } as Partial<EditorObject>, true)}><AlignCenter className="h-4 w-4" /></ToolbarButton><ToolbarButton title="Align right" active={selectedObject.align === "right"} onClick={() => updateObject(selectedObject.id, { align: "right" } as Partial<EditorObject>, true)}><AlignRight className="h-4 w-4" /></ToolbarButton></div>
-            <div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setInlineEditingId(selectedObject.id)} className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-black text-blue-700">Edit / replace</button><button type="button" onClick={addTextNearSelected} className="rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-black text-violet-700">Add text nearby</button>{selectedObject.sourceHitId && <><button type="button" onClick={removeSelectedSourceText} className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-black text-red-700">Remove original text</button><button type="button" onClick={restoreOriginalSelected} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-700">Restore original</button></>}</div>{selectedObject.sourceHitId && currentTextHits.find((hit) => hit.id === selectedObject.sourceHitId)?.tableRow !== undefined && (() => { const sourceHit = currentTextHits.find((hit) => hit.id === selectedObject.sourceHitId)!; return <p className="rounded-xl border border-cyan-100 bg-cyan-50 p-3 text-[10px] font-black text-cyan-800">Table cell • Row {(sourceHit.tableRow ?? 0) + 1} • Column {(sourceHit.tableColumn ?? 0) + 1}</p>; })()}<p className="rounded-xl bg-slate-50 p-3 text-[10px] font-semibold leading-5 text-slate-600">For OCR/image text, Remove keeps the sampled background cover so the old word stays erased. Restore original removes both the replacement and its cover.</p>
+          {selectedText && <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-lg bg-slate-900 px-2 py-1 text-[10px] font-bold text-white">{selectedText.source === "ocr" ? "Scanned text" : selectedText.source === "replacement" ? "PDF text" : "New text"}</span>
+              <span data-ajn-match-state={matchState} title={matchState === "exact" ? (exactReady ? "Saved with the document's own embedded font" : "Same typeface as the original is embedded") : exactInfo?.reason ? `${exactInfo.reason}: saved in the closest font` : matchState === "visual" ? "Closest font with matched size, weight and width" : "Original font unknown; using a standard font"} className={`rounded-lg px-2 py-1 text-[10px] font-bold ${matchState === "exact" ? "bg-emerald-100 text-emerald-800" : matchState === "visual" ? "bg-blue-100 text-blue-800" : "bg-amber-100 text-amber-800"}`}>{matchState === "exact" ? (exactReady ? "Exact match · original font" : "Exact match") : matchState === "visual" ? "Visual match" : "Fallback"}</span>
+              {selectedSourceHit?.ocr && selectedSourceHit.confidence !== undefined && <span className="rounded-lg bg-violet-100 px-2 py-1 text-[10px] font-bold text-violet-800" title="OCR confidence, not verified accuracy">OCR {Math.round(selectedSourceHit.confidence)}%</span>}
+              {selectedText.sourceHitId && <button type="button" disabled={loading || ocrBusy} onClick={() => void rematchSelectedTextStyle()} className="ml-auto inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-700 disabled:opacity-40"><Wand2 className="h-3 w-3" /> Auto match</button>}
+            </div>
+            <textarea aria-label="Text" value={selectedText.text} onFocus={() => rememberTextEditStart(selectedText)} onChange={(event) => updateTextValue(selectedText, event.target.value)} onBlur={() => finishTextEdit(selectedText.id)} rows={3} className="w-full rounded-xl border border-slate-200 p-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-500/20" />
+            <div className="grid grid-cols-[1fr_88px] gap-2"><FontSelect value={selectedText.fontFamily} detected={selectedSourceHit && !selectedSourceHit.ocr ? normalizeDetectedFontFamily(selectedSourceHit.fontFamily) : undefined} onChange={(fontFamily) => setText({ fontFamily, loadedFontName: "" })} /><SizeSelect value={selectedText.fontSize} onChange={(fontSize) => setText({ fontSize, matchedFontSize: fontSize })} /></div>
+            <div className="flex flex-wrap gap-1">
+              <ToolbarButton title="Bold" active={selectedText.bold} onClick={() => setText({ bold: !selectedText.bold })}><Bold className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Italic" active={selectedText.italic} onClick={() => setText({ italic: !selectedText.italic })}><Italic className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Underline" active={selectedText.underline} onClick={() => setText({ underline: !selectedText.underline })}><Underline className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Strikethrough" active={Boolean(selectedText.strike)} onClick={() => setText({ strike: !selectedText.strike })}><Strikethrough className="h-4 w-4" /></ToolbarButton>
+              <span className="mx-0.5 w-px bg-slate-200" />
+              <ToolbarButton title="Align left" active={selectedText.align === "left"} onClick={() => setText({ align: "left" })}><AlignLeft className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Align center" active={selectedText.align === "center"} onClick={() => setText({ align: "center" })}><AlignCenter className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Align right" active={selectedText.align === "right"} onClick={() => setText({ align: "right" })}><AlignRight className="h-4 w-4" /></ToolbarButton>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>{label("Color")}<ColorPicker label="Text color" value={selectedText.color} opacity={selectedText.opacity} onOpacityChange={(opacity) => updateObject(selectedText.id, { opacity } as Partial<EditorObject>)} onChange={(color) => setText({ color })} /></div>
+              <div>{label("Highlight")}<ColorPicker label="Highlight color" allowNone value={selectedText.background} onChange={(background) => updateObject(selectedText.id, { background } as Partial<EditorObject>)} /></div>
+            </div>
+            <details className="group rounded-xl border border-slate-200 bg-white px-3 py-2">
+              <summary className="cursor-pointer list-none text-xs font-bold text-slate-600">Spacing &amp; rotation</summary>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                <label className="block">{label("Letter")}<input type="number" step={0.25} min={-5} max={40} value={selectedText.letterSpacing} onChange={(event) => setText({ letterSpacing: clamp(Number(event.target.value) || 0, -5, 40) })} className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-2 text-sm" /></label>
+                <label className="block">{label("Line")}<input type="number" step={0.05} min={0.7} max={4} value={selectedText.lineHeight} onChange={(event) => setText({ lineHeight: clamp(Number(event.target.value) || 1.2, 0.7, 4) })} className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-2 text-sm" /></label>
+                <label className="block">{label("Rotate")}<input type="number" min={-360} max={360} value={selectedText.rotation} onChange={(event) => updateObject(selectedText.id, { rotation: Number(event.target.value) || 0 } as Partial<EditorObject>)} className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-2 text-sm" /></label>
+              </div>
+            </details>
+            <div className="space-y-1.5">{label("Smart assist")}{assistList(selectionSuggestions)}</div>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={addTextNearSelected} className="rounded-xl border border-slate-200 bg-white py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Add text nearby</button>
+              <button type="button" onClick={duplicateSelected} className="rounded-xl border border-slate-200 bg-white py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Duplicate</button>
+              {selectedText.sourceHitId && <button type="button" onClick={restoreOriginalSelected} className="rounded-xl border border-slate-200 bg-white py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Restore original</button>}
+              <button type="button" onClick={selectedText.sourceHitId ? removeSelectedSourceText : deleteSelected} className="rounded-xl border border-red-200 bg-red-50 py-2 text-xs font-bold text-red-700">{selectedText.sourceHitId ? "Erase text" : "Delete"}</button>
+            </div>
           </div>}
 
-          {selectedObject?.type === "link" && <div className="mt-5 space-y-4"><label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Link URL</span><input value={selectedObject.url} onChange={(event) => updateObject(selectedObject.id, { url: event.target.value } as Partial<EditorObject>)} placeholder="https://example.com or mailto:name@example.com" className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-semibold" /></label><p className="rounded-xl bg-cyan-50 p-3 text-[10px] font-semibold leading-5 text-cyan-800">The dashed cyan box is only an editor guide. Export creates a clickable PDF link annotation.</p></div>}
+          {selectedImage && <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => imageInputRef.current?.click()} className="rounded-xl bg-blue-600 py-2 text-xs font-bold text-white">Replace</button>
+              <button type="button" onClick={() => setCropOpen(true)} className="rounded-xl border border-slate-200 bg-white py-2 text-xs font-bold text-slate-700">Crop</button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              <ToolbarButton title="Rotate left" onClick={() => updateObject(selectedImage.id, { rotation: (((selectedImage.rotation + 90) % 360) + 360) % 360 } as Partial<EditorObject>)}><RotateCcw className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Rotate right" onClick={() => updateObject(selectedImage.id, { rotation: (((selectedImage.rotation - 90) % 360) + 360) % 360 } as Partial<EditorObject>)}><RotateCw className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Flip horizontally" active={Boolean(selectedImage.flipX)} onClick={() => updateObject(selectedImage.id, { flipX: !selectedImage.flipX } as Partial<EditorObject>)}><FlipHorizontal2 className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Flip vertically" active={Boolean(selectedImage.flipY)} onClick={() => updateObject(selectedImage.id, { flipY: !selectedImage.flipY } as Partial<EditorObject>)}><FlipVertical2 className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Bring forward" onClick={() => moveLayer(1)}><ArrowUpToLine className="h-4 w-4" /></ToolbarButton>
+              <ToolbarButton title="Send backward" onClick={() => moveLayer(-1)}><ArrowDownToLine className="h-4 w-4" /></ToolbarButton>
+            </div>
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={selectedImage.lockAspect !== false} onChange={(event) => updateObject(selectedImage.id, { lockAspect: event.target.checked } as Partial<EditorObject>, false)} /> Keep aspect ratio</label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">{label("Width")}<input type="number" min={MIN_OBJECT_SIZE} value={Math.round(selectedImage.width)} onChange={(event) => { const width = Math.max(MIN_OBJECT_SIZE, Number(event.target.value) || MIN_OBJECT_SIZE); const height = selectedImage.lockAspect !== false ? width * selectedImage.height / Math.max(1, selectedImage.width) : selectedImage.height; updateObject(selectedImage.id, { width, height, y: selectedImage.y + selectedImage.height - height } as Partial<EditorObject>); }} className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-2 text-sm" /></label>
+              <label className="block">{label("Height")}<input type="number" min={MIN_OBJECT_SIZE} value={Math.round(selectedImage.height)} onChange={(event) => { const height = Math.max(MIN_OBJECT_SIZE, Number(event.target.value) || MIN_OBJECT_SIZE); const width = selectedImage.lockAspect !== false ? height * selectedImage.width / Math.max(1, selectedImage.height) : selectedImage.width; updateObject(selectedImage.id, { width, height, y: selectedImage.y + selectedImage.height - height } as Partial<EditorObject>); }} className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-2 text-sm" /></label>
+            </div>
+          </div>}
 
-          {(selectedObject?.type === "image" || selectedObject?.type === "signature") && <div className="mt-5 space-y-4"><button type="button" onClick={() => imageInputRef.current?.click()} className="w-full rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-black text-blue-700">{selectedObject.type === "image" ? "Replace image" : "Use another image"}</button><label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Rotation</span><input type="number" min={-360} max={360} value={selectedObject.rotation} onChange={(event) => updateObject(selectedObject.id, { rotation: Number(event.target.value) || 0 } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold" /></label></div>}
+          {selectedObject?.type === "link" && <label className="block">{label("Link URL")}<input value={selectedObject.url} onChange={(event) => updateObject(selectedObject.id, { url: event.target.value } as Partial<EditorObject>)} placeholder="https://" className="mt-1 h-10 w-full rounded-xl border border-slate-200 px-3 text-sm" /></label>}
 
-          {selectedObject && ["whiteout", "highlight", "rect", "ellipse", "redact"].includes(selectedObject.type) && <div className="mt-5 space-y-4">{selectedObject.type !== "redact" && <><label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Fill</span><input type="color" value={(selectedObject as RectObject).fill === "transparent" ? "#ffffff" : (selectedObject as RectObject).fill} onChange={(event) => updateObject(selectedObject.id, { fill: event.target.value } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 bg-white p-1" /></label><label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Border</span><input type="color" value={(selectedObject as RectObject).stroke === "transparent" ? "#2563eb" : (selectedObject as RectObject).stroke} onChange={(event) => updateObject(selectedObject.id, { stroke: event.target.value } as Partial<EditorObject>)} className="mt-2 h-10 w-full rounded-xl border border-slate-200 bg-white p-1" /></label></>} {selectedObject.type === "redact" && <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-[10px] font-semibold leading-5 text-red-800">Secure redaction is fixed black and fully opaque. On export, the affected original page is rasterized and the redaction is burned into the pixels.</div>}</div>}
+          {selectedObject && ["whiteout", "highlight", "rect", "ellipse"].includes(selectedObject.type) && <div className="grid grid-cols-2 gap-2">
+            <div>{label("Fill")}<ColorPicker label="Fill color" allowNone value={(selectedObject as RectObject).fill} onChange={(fill) => updateObject(selectedObject.id, { fill } as Partial<EditorObject>)} /></div>
+            <div>{label("Border")}<ColorPicker label="Border color" allowNone value={(selectedObject as RectObject).stroke} onChange={(stroke) => updateObject(selectedObject.id, { stroke, strokeWidth: stroke === "transparent" ? 0 : Math.max(1, (selectedObject as RectObject).strokeWidth) } as Partial<EditorObject>)} /></div>
+          </div>}
+          {selectedObject?.type === "ink" && <div className="grid grid-cols-2 gap-2">
+            <div>{label("Pen color")}<ColorPicker label="Pen color" value={selectedObject.stroke} onChange={(stroke) => updateObject(selectedObject.id, { stroke } as Partial<EditorObject>)} /></div>
+            <label className="block">{label("Thickness")}<input type="range" min={0.5} max={12} step={0.5} value={selectedObject.strokeWidth} onChange={(event) => updateObject(selectedObject.id, { strokeWidth: Number(event.target.value) } as Partial<EditorObject>)} className="mt-3 w-full accent-blue-600" aria-label="Pen thickness" /></label>
+          </div>}
+          {mode === "draw" && !selectedObject && <div className="grid grid-cols-2 gap-2" data-ajn-pen-settings="true">
+            <div>{label("Pen color")}<ColorPicker label="Pen color" value={penColor} onChange={setPenColor} /></div>
+            <label className="block">{label(`Thickness ${penWidth}pt`)}<input type="range" min={0.5} max={12} step={0.5} value={penWidth} onChange={(event) => setPenWidth(Number(event.target.value))} className="mt-3 w-full accent-blue-600" aria-label="Pen thickness" /></label>
+          </div>}
+          {selectedObject?.type === "note" && <div className="space-y-2">
+            <label className="block">{label("Comment")}<textarea autoFocus={!selectedObject.text} value={selectedObject.text} onChange={(event) => updateObject(selectedObject.id, { text: event.target.value } as Partial<EditorObject>)} rows={4} placeholder="Type your comment…" aria-label="Comment text" className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm" /></label>
+            <div>{label("Note color")}<ColorPicker label="Note color" value={selectedObject.color} onChange={(color) => updateObject(selectedObject.id, { color } as Partial<EditorObject>)} /></div>
+            <p className="text-[11px] font-semibold text-slate-500">Saved as a PDF comment that opens in Acrobat, Preview and browsers.</p>
+          </div>}
+          {selectedObject?.type === "redact" && <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">Burned into the page on download. Nothing underneath can be recovered.</p>}
 
-          {selectedObject && <div className="mt-5 space-y-4 border-t border-slate-100 pt-5"><label className="block"><span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Opacity {Math.round(selectedObject.opacity * 100)}%</span><input type="range" min={selectedObject.type === "redact" ? 100 : 10} max={100} value={selectedObject.type === "redact" ? 100 : Math.round(selectedObject.opacity * 100)} onChange={(event) => updateObject(selectedObject.id, { opacity: Number(event.target.value) / 100 } as Partial<EditorObject>)} className="mt-2 w-full" /></label><div className="grid grid-cols-1 gap-2"><button type="button" onClick={duplicateSelected} className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-700">Duplicate</button><button type="button" onClick={deleteSelected} className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-black text-red-700">Remove selected</button></div></div>}
-
-          <div className="mt-6 border-t border-slate-100 pt-5"><div className="rounded-2xl bg-emerald-50 p-4"><div className="flex items-center gap-2 text-xs font-black text-emerald-900"><ShieldCheck className="h-4 w-4" /> Local processing workflow</div><p className="mt-2 text-[11px] font-medium leading-5 text-emerald-800">Your PDF stays in this browser while you edit and download. Text recognition runs on your device, and unsaved edits are kept on this device so you can continue later.</p></div><button type="button" onClick={() => void resetEditor()} className="mt-3 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-600 hover:bg-slate-50">Close editor</button></div>
+          {selectedObject && <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+            {selectedObject.type !== "redact" && <label className="flex items-center gap-2">{label("Opacity")}<input type="range" min={10} max={100} value={Math.round(selectedObject.opacity * 100)} onChange={(event) => updateObject(selectedObject.id, { opacity: Number(event.target.value) / 100 } as Partial<EditorObject>)} className="flex-1 accent-blue-600" aria-label="Opacity" /><span className="w-9 text-right text-xs font-semibold text-slate-500">{Math.round(selectedObject.opacity * 100)}%</span></label>}
+            {!selectedText && <div className="grid grid-cols-2 gap-2"><button type="button" onClick={duplicateSelected} className="rounded-xl border border-slate-200 py-2 text-xs font-bold text-slate-700">Duplicate</button><button type="button" onClick={deleteSelected} className="rounded-xl border border-red-200 bg-red-50 py-2 text-xs font-bold text-red-700">Delete</button></div>}
+          </div>}
         </aside>
       </div>
 
-      {(status || error) && <div role={error ? "alert" : "status"} aria-live="polite" className={`pointer-events-none fixed left-1/2 z-[150] w-[min(92vw,640px)] -translate-x-1/2 ${panelVisible ? "top-28 lg:bottom-4 lg:top-auto" : "bottom-4"}`}><div className={`rounded-2xl border px-4 py-2.5 text-xs font-bold shadow-xl sm:text-sm ${error ? "border-red-200 bg-red-50 text-red-700" : "border-slate-200 bg-white/95 text-slate-700"}`}><div className="flex items-center gap-2">{busy ? <Loader2 className="h-4 w-4 shrink-0 animate-spin" /> : error ? <X className="h-4 w-4 shrink-0" /> : <Save className="h-4 w-4 shrink-0 text-emerald-600" />}<span className="min-w-0">{error || status}</span>{error ? <button type="button" aria-label="Dismiss error" onClick={() => setError("")} className="pointer-events-auto ml-auto rounded-lg p-1 hover:bg-red-100"><X className="h-4 w-4" /></button> : !busy && <button type="button" aria-label="Dismiss" onClick={() => setStatus("")} className="pointer-events-auto ml-auto rounded-lg p-1 hover:bg-slate-100"><X className="h-3.5 w-3.5" /></button>}</div></div></div>}
+      <nav className="fixed inset-x-0 bottom-0 z-[115] border-t border-white/70 bg-white/90 px-2 pb-[max(.5rem,env(safe-area-inset-bottom))] pt-2 shadow-[0_-10px_30px_rgba(15,23,42,.08)] backdrop-blur-xl lg:hidden" aria-label="Mobile editing tools">
+        <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">{textFormatBar ?? imageBar ?? toolsRow}</div>
+      </nav>
+
+      {(status || error) && <div role={error ? "alert" : "status"} aria-live="polite" className="pointer-events-none fixed left-1/2 top-[64px] z-[150] w-[min(92vw,560px)] -translate-x-1/2 lg:top-auto lg:bottom-4"><div className={`animate-[ajnPop_.16s_ease-out] rounded-2xl border px-4 py-2.5 text-xs font-semibold shadow-xl backdrop-blur-xl sm:text-sm ${error ? "border-red-200 bg-red-50/95 text-red-700" : "border-white/70 bg-white/90 text-slate-700"}`}><div className="flex items-center gap-2">{busy ? <Loader2 className="h-4 w-4 shrink-0 animate-spin text-blue-600" /> : error ? <X className="h-4 w-4 shrink-0" /> : <Save className="h-4 w-4 shrink-0 text-emerald-600" />}<span className="min-w-0">{error || status}</span>{error ? <button type="button" aria-label="Dismiss error" onClick={() => setError("")} className="pointer-events-auto ml-auto rounded-lg p-1 hover:bg-red-100"><X className="h-4 w-4" /></button> : !busy && <button type="button" aria-label="Dismiss" onClick={() => setStatus("")} className="pointer-events-auto ml-auto rounded-lg p-1 hover:bg-slate-100"><X className="h-3.5 w-3.5" /></button>}</div></div></div>}
     </div>
   );
 }

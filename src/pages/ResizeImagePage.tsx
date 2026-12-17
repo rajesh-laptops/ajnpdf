@@ -5,7 +5,7 @@ import { ToolShell } from '../components/ToolShell';
 import { DropZone } from '../components/DropZone';
 import { ProcessingProgress } from '../components/ProcessingProgress';
 import { ResultSuccessCard } from '../components/ResultSuccessCard';
-import { FieldLabel, PrimaryButton, Segmented, SelectedFileBar, outputName, toToolError, useToolRunner } from '../components/toolkit';
+import { FieldLabel, PrimaryButton, Segmented, SelectedFileBar, outputName, useToolRunner } from '../components/toolkit';
 import { downloadBlob, formatBytes } from '../utils/pdfEngine';
 import { resizeImageToTarget, type ResizeImageResult } from '../utils/pdfTools';
 import { trackToolRun } from '../utils/analytics';

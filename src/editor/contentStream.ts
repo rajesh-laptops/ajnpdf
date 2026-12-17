@@ -39,7 +39,9 @@ export interface RemovalReport {
   removed: number[];
   /** Glyphs found inside a box that could not be removed safely. */
   blocked: number[];
-  /** True when the page draws form XObjects that contain text we did not inspect. */
+  /** Page font resource (and effective size) found under each box, if any. */
+  fonts: Array<{ key: string; size: number } | null>;
+  /** True when the page draws form XObjects with text we could not safely edit. */
   formsHaveText: boolean;
   /** True when the content stream was rewritten. */
   changed: boolean;
@@ -275,7 +277,7 @@ function parseOps(src: Uint8Array): Op[] {
 /* Fonts                                                               */
 /* ------------------------------------------------------------------ */
 
-interface FontInfo {
+export interface FontInfo {
   supported: boolean;
   twoByte: boolean;
   width: (code: number) => number; // glyph units (1/1000 em)
@@ -320,7 +322,7 @@ const numberOf = (doc: PDFDocument, obj: unknown): number | undefined => {
   return value instanceof PDFNumber ? value.asNumber() : undefined;
 };
 
-function readFont(doc: PDFDocument, fontDict: PDFDict): FontInfo {
+export function readFont(doc: PDFDocument, fontDict: PDFDict): FontInfo {
   const unsupported: FontInfo = { supported: false, twoByte: false, width: () => 500 };
   const subtype = fontDict.lookup(PDFName.of('Subtype'));
   const subtypeName = subtype instanceof PDFName ? subtype.decodeText() : '';
@@ -404,7 +406,7 @@ function readFont(doc: PDFDocument, fontDict: PDFDict): FontInfo {
 /* Stream helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-function streamBytes(stream: PDFStream): Uint8Array {
+export function streamBytes(stream: PDFStream): Uint8Array {
   if (stream instanceof PDFRawStream) return decodePDFRawStream(stream).decode();
   const maybe = stream as unknown as { getUnencodedContents?: () => Uint8Array; getContents: () => Uint8Array };
   return maybe.getUnencodedContents ? maybe.getUnencodedContents() : maybe.getContents();
@@ -431,27 +433,6 @@ function pageContentBytes(page: PDFPage): Uint8Array | null {
     offset += 1;
   }
   return out;
-}
-
-function formsContainText(page: PDFPage): boolean {
-  const resources = page.node.Resources();
-  const xobjects = resources?.lookup(PDFName.of('XObject'));
-  if (!(xobjects instanceof PDFDict)) return false;
-  for (const [, value] of xobjects.entries()) {
-    const stream = value instanceof PDFRef ? page.doc.context.lookup(value) : value;
-    if (!(stream instanceof PDFStream)) continue;
-    const subtype = stream.dict.lookup(PDFName.of('Subtype'));
-    if (!(subtype instanceof PDFName) || subtype.decodeText() !== 'Form') continue;
-    try {
-      const bytes = streamBytes(stream);
-      for (let i = 0; i + 1 < bytes.length; i += 1) {
-        if (bytes[i] === 0x42 && bytes[i + 1] === 0x54 && (i === 0 || isWhite(bytes[i - 1]) || isDelim(bytes[i - 1])) && (i + 2 >= bytes.length || isWhite(bytes[i + 2]))) return true;
-      }
-    } catch {
-      return true; // unreadable form: assume it may contain text
-    }
-  }
-  return false;
 }
 
 const fmt = (n: number) => {
@@ -487,23 +468,71 @@ interface TextState {
 
 /**
  * Remove every glyph whose centre falls inside one of `boxes` (PDF user space)
- * from the page's own content stream. Returns per-box counts so the caller can
- * decide whether a visual cover is still needed.
+ * from the page's content stream and from form XObjects it draws (once each).
+ * Returns per-box counts plus the original font that sat under each box, so the
+ * caller can drop visual covers and reuse the font for the replacement text.
  */
 export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance = 0.6): RemovalReport {
   const report: RemovalReport = {
     removed: boxes.map(() => 0),
     blocked: boxes.map(() => 0),
+    fonts: boxes.map(() => null),
     formsHaveText: false,
     changed: false,
   };
   if (!boxes.length) return report;
-  report.formsHaveText = formsContainText(page);
   const src = pageContentBytes(page);
   if (!src) return report;
-
   const doc = page.doc;
-  const fontsDict = page.node.Resources()?.lookup(PDFName.of('Font'));
+  const fontVotes = boxes.map(() => new Map<string, { count: number; size: number }>());
+  const resources = page.node.Resources();
+  const out = processStream(doc, src, resources ?? null, [...IDENTITY], boxes, tolerance, report, fontVotes, 0, true);
+  if (out) {
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.flateStream(out)));
+    report.changed = true;
+  }
+  fontVotes.forEach((votes, index) => {
+    let best: { key: string; count: number; size: number } | null = null;
+    for (const [key, vote] of votes) if (!best || vote.count > best.count) best = { key, ...vote };
+    if (best) report.fonts[index] = { key: best.key, size: best.size };
+  });
+  return report;
+}
+
+function formXObjectsWithText(doc: PDFDocument, resources: PDFDict | null): Map<string, PDFStream> {
+  const found = new Map<string, PDFStream>();
+  const xobjects = resources?.lookup(PDFName.of('XObject'));
+  if (!(xobjects instanceof PDFDict)) return found;
+  for (const [name, value] of xobjects.entries()) {
+    const stream = value instanceof PDFRef ? doc.context.lookup(value) : value;
+    if (!(stream instanceof PDFStream)) continue;
+    const subtype = stream.dict.lookup(PDFName.of('Subtype'));
+    if (subtype instanceof PDFName && subtype.decodeText() === 'Form') found.set(name.decodeText(), stream);
+  }
+  return found;
+}
+
+const containsTextOps = (bytes: Uint8Array) => {
+  for (let i = 0; i + 1 < bytes.length; i += 1) {
+    if (bytes[i] === 0x42 && bytes[i + 1] === 0x54 && (i === 0 || isWhite(bytes[i - 1]) || isDelim(bytes[i - 1])) && (i + 2 >= bytes.length || isWhite(bytes[i + 2]))) return true;
+  }
+  return false;
+};
+
+/** Rewrite one content stream; returns new bytes when something was removed, else null. */
+function processStream(
+  doc: PDFDocument,
+  src: Uint8Array,
+  resources: PDFDict | null,
+  baseCtm: Matrix,
+  boxes: RemovalBox[],
+  tolerance: number,
+  report: RemovalReport,
+  fontVotes: Array<Map<string, { count: number; size: number }>>,
+  depth: number,
+  isPage: boolean
+): Uint8Array | null {
+  const fontsDict = resources?.lookup(PDFName.of('Font'));
   const fontCache = new Map<string, FontInfo>();
   const fontFor = (name: string): FontInfo => {
     const cached = fontCache.get(name);
@@ -532,7 +561,12 @@ export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance 
   };
 
   const ops = parseOps(src);
-  let state: TextState = { ctm: [...IDENTITY], tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fontName: '', fontSize: 0 };
+  // Forms drawn exactly once can be edited safely; forms reused several times are left alone.
+  const forms = formXObjectsWithText(doc, resources);
+  const formUses = new Map<string, number>();
+  for (const op of ops) if (op.op === 'Do' && op.operands[0]?.t === 'name') formUses.set(op.operands[0].v, (formUses.get(op.operands[0].v) ?? 0) + 1);
+
+  let state: TextState = { ctm: [...baseCtm] as Matrix, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fontName: '', fontSize: 0 };
   const stack: TextState[] = [];
   let tm: Matrix = [...IDENTITY];
   let tlm: Matrix = [...IDENTITY];
@@ -543,10 +577,6 @@ export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance 
     tm = mul([1, 0, 0, 1, tx, 0], tm);
   };
 
-  /**
-   * Walk the glyphs of one show operation. Returns the TJ items to write when at
-   * least one glyph was removed, or null to keep the operation as it is.
-   */
   const show = (elements: Value[]): string | null => {
     const font = fontFor(state.fontName);
     const fs = state.fontSize;
@@ -586,6 +616,13 @@ export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance 
           removedAny = true;
           flushRun();
           pendingNumber += -(w0 + ((state.tc + (isSpace ? state.tw : 0)) * 1000) / fs);
+          if (isPage && code !== 32) {
+            // Remember which page font (and effective size) the edited text used.
+            const size = Math.abs(fs) * Math.hypot(glyphMatrix[2], glyphMatrix[3]);
+            const vote = fontVotes[hit].get(state.fontName) ?? { count: 0, size };
+            vote.count += 1;
+            fontVotes[hit].set(state.fontName, vote);
+          }
         } else {
           if (hit >= 0 && !font.supported && code !== 32) {
             report.blocked[hit] += 1;
@@ -684,12 +721,47 @@ export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance 
         if (out) replacements.set(index, `${fmt(state.tw)} Tw ${fmt(state.tc)} Tc T* ${out}`);
         break;
       }
+      case 'Do': {
+        const name = operands[0]?.t === 'name' ? operands[0].v : '';
+        const form = forms.get(name);
+        if (!form) break;
+        let bytes: Uint8Array;
+        try {
+          bytes = streamBytes(form);
+        } catch {
+          report.formsHaveText = true;
+          break;
+        }
+        const hasText = containsTextOps(bytes);
+        const hasForms = /\bDo\b/.test(new TextDecoder('latin1').decode(bytes));
+        if (!hasText && !hasForms) break;
+        if ((formUses.get(name) ?? 0) > 1 || depth >= 4) {
+          if (hasText || hasForms) report.formsHaveText = true;
+          break;
+        }
+        const matrixArr = form.dict.lookup(PDFName.of('Matrix'));
+        const formMatrix: Matrix = matrixArr instanceof PDFArray && matrixArr.size() === 6
+          ? (Array.from({ length: 6 }, (_, i) => numberOf(doc, matrixArr.get(i)) ?? 0) as Matrix)
+          : [...IDENTITY];
+        const formResources = form.dict.lookup(PDFName.of('Resources'));
+        const rewritten = processStream(doc, bytes, formResources instanceof PDFDict ? formResources : resources, mul(formMatrix, state.ctm), boxes, tolerance, report, fontVotes, depth + 1, false);
+        if (rewritten) {
+          // Replace the form's content, keeping its dictionary (BBox, Matrix, Resources…).
+          const dict = form.dict.clone(doc.context);
+          for (const key of ['Filter', 'DecodeParms', 'Length']) dict.delete(PDFName.of(key));
+          const replacement = doc.context.flateStream(rewritten, Object.fromEntries(Array.from(dict.entries()).map(([k, v]) => [k.decodeText(), v])) as never);
+          const xobjects = resources?.lookup(PDFName.of('XObject'));
+          if (xobjects instanceof PDFDict) xobjects.set(PDFName.of(name), doc.context.register(replacement));
+          report.changed = true;
+        }
+        break;
+      }
       default:
         break;
     }
   }
 
-  if (!replacements.size) return report;
+  if (!replacements.size) return null;
 
   // Rebuild the stream: untouched byte ranges are copied as they are.
   const pieces: Uint8Array[] = [];
@@ -708,8 +780,5 @@ export function removeTextInBoxes(page: PDFPage, boxes: RemovalBox[], tolerance 
     out.set(piece, offset);
     offset += piece.length;
   }
-  const stream = doc.context.flateStream(out);
-  page.node.set(PDFName.of('Contents'), doc.context.register(stream));
-  report.changed = true;
-  return report;
+  return out;
 }

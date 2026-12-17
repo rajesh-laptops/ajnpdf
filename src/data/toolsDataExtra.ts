@@ -62,10 +62,10 @@ export const EXTRA_TOOLS_CONTENT: Record<ExtraId, ToolContentData> = {
     ],
     limitationsHeading: 'Limitations',
     limitations: [
-      'Edited text is written in the closest standard font (Helvetica, Times or Courier family). Unusual fonts are matched in weight and width but not copied exactly.',
+      'Edited text reuses the PDF’s own embedded font when every character you type is in it. Otherwise the closest available font is used and matched in size, weight and width; the editor shows which happened.',
       'Text that runs at an angle, and text inside some complex layers, can be covered and retyped but not edited in place.',
       'OCR is very accurate on clear scans. Low-quality photos may need a word or two corrected by hand, and the editor leaves unreadable words blank instead of guessing.',
-      'Text in Hindi, Telugu and other Indian scripts is saved as a sharp image so it always displays correctly; it cannot be searched in the final PDF.',
+      'New text in Hindi, Telugu and other Indian scripts is drawn as a sharp image so it always displays correctly, with an invisible text copy behind it so it can still be searched and copied.',
       'Secure redaction turns the affected page into an image so nothing under the black box can be recovered.',
       'Password-protected PDFs must be unlocked first with Unlock PDF.',
     ],
@@ -91,6 +91,11 @@ export const EXTRA_TOOLS_CONTENT: Record<ExtraId, ToolContentData> = {
           'Yes. Tap any text and type. On download the original words are removed from the page and your new text is written as real PDF text in a matching font, so the old text cannot be copied back out.',
       },
       {
+        question: 'Can I also edit Word, Excel or PowerPoint files?',
+        answer:
+          'Yes. Drop a .docx, .xlsx or .pptx file into the same box. Text, formatting, tables, cells with formulas, slides and pictures are edited in the original file and downloaded in the same format. Charts in Excel files are not kept, and the editor tells you before you download.',
+      },
+      {
         question: 'Can I edit a scanned PDF?',
         answer:
           'Yes. The built-in OCR reads scanned pages on your device and makes every word and table cell editable. Recognized pages also become searchable in the downloaded file.',
@@ -106,7 +111,7 @@ export const EXTRA_TOOLS_CONTENT: Record<ExtraId, ToolContentData> = {
       {
         question: 'Can I type in Hindi or Telugu?',
         answer:
-          'Yes. Type in any language your keyboard supports. Text in Indian scripts is saved as a sharp image of exactly what you typed, so it displays correctly everywhere.',
+          'Yes. Type in any language your keyboard supports. Text in Indian scripts is saved as a sharp image of exactly what you typed, plus an invisible text layer, so it displays correctly everywhere and can still be found with search.',
       },
       {
         question: 'Does editing work on Android and iPhone?',

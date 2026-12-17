@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { m, AnimatePresence } from 'framer-motion';
 import { Download, RotateCcw, Info, Eye, Share2, Check } from 'lucide-react';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { shareFileOrLink } from '../utils/pdfEngine';
@@ -100,7 +100,7 @@ export function ResultSuccessCard({
           fill="none"
           aria-hidden="true"
         >
-          <motion.circle
+          <m.circle
             cx="18"
             cy="18"
             r="15"
@@ -110,7 +110,7 @@ export function ResultSuccessCard({
             animate={{ pathLength: 1, opacity: 1 }}
             transition={{ duration: 0.35, ease: 'easeOut' }}
           />
-          <motion.path
+          <m.path
             d="M11.5 18.5L16 23L25 13.5"
             stroke="currentColor"
             strokeWidth="2.75"
@@ -139,7 +139,7 @@ export function ResultSuccessCard({
       {/* Toast Notification for Share feedback */}
       <AnimatePresence>
         {toast && (
-          <motion.div
+          <m.div
             role="status"
             aria-live="polite"
             initial={{ opacity: 0, y: -6 }}
@@ -157,14 +157,14 @@ export function ResultSuccessCard({
               <Info className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             )}
             <span>{toast.message}</span>
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
 
       {/* Action Buttons: Download + Preview + Share + Start Over */}
       <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
         {/* Primary Download Button */}
-        <motion.button
+        <m.button
           type="button"
           onClick={onDownload}
           initial={{ scale: 0.94, opacity: 0 }}
@@ -174,11 +174,11 @@ export function ResultSuccessCard({
         >
           <Download className="w-5 h-5" aria-hidden="true" />
           <span>{downloadLabel}</span>
-        </motion.button>
+        </m.button>
 
         {/* Preview Button */}
         {canPreview && (
-          <motion.button
+          <m.button
             type="button"
             onClick={handlePreviewClick}
             initial={{ scale: 0.94, opacity: 0 }}
@@ -188,12 +188,12 @@ export function ResultSuccessCard({
           >
             <Eye className="w-4 h-4 text-brand" aria-hidden="true" />
             <span>Preview</span>
-          </motion.button>
+          </m.button>
         )}
 
         {/* Share Button */}
         {canShare && (
-          <motion.button
+          <m.button
             type="button"
             onClick={handleShareClick}
             initial={{ scale: 0.94, opacity: 0 }}
@@ -203,7 +203,7 @@ export function ResultSuccessCard({
           >
             <Share2 className="w-4 h-4 text-brand" aria-hidden="true" />
             <span>Share</span>
-          </motion.button>
+          </m.button>
         )}
 
         {/* Reset / Start over Button */}

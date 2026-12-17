@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileText, Download, Trash2, Upload, Info, Check, RefreshCw } from 'lucide-react';
+import { Upload, Info, RefreshCw } from 'lucide-react';
 import { TOOLS_CONTENT } from '../data/toolsData';
 import { ToolShell } from '../components/ToolShell';
 import { ProcessingProgress } from '../components/ProcessingProgress';

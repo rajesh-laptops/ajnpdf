@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { motion } from 'framer-motion';
+import { m } from 'framer-motion';
 import { ArrowRight, Shield, Zap, Layers } from 'lucide-react';
 import { SITE_CONFIG, TOOLS_LIST, toCanonicalUrl } from '../config/site';
 import { BLOG_POSTS } from '../data/blogPosts';
@@ -19,7 +19,7 @@ const HOME_FAQS: ToolFaq[] = [
   {
     question: 'Is AJN PDF completely free to use?',
     answer:
-      'Yes. All six PDF tools are 100% free with no hidden subscriptions, no watermarks, and no daily file limits.',
+      'Yes. Every tool on AJN PDF is free to use with no sign-up, no watermarks and no daily file limits. The site is supported by ads.',
   },
   {
     question: 'Do I need to create an account or sign in?',
@@ -148,7 +148,7 @@ export default function HomePage() {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
           {TOOLS_LIST.map((tool, index) => (
-            <motion.div
+            <m.div
               key={tool.id}
               initial={hasMounted ? { opacity: 0, y: 14 } : false}
               animate={{ opacity: 1, y: 0 }}
@@ -177,7 +177,7 @@ export default function HomePage() {
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
                 </span>
               </Link>
-            </motion.div>
+            </m.div>
           ))}
         </div>
 

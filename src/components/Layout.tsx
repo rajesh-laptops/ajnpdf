@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
-import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
+import { AnimatePresence, LazyMotion, MotionConfig, domAnimation, m } from 'framer-motion';
 import { Menu, X, ChevronDown } from 'lucide-react';
 import { NAV_LINKS, SITE_CONFIG, TOOLS_LIST } from '../config/site';
 import { CookieBanner } from './CookieBanner';
@@ -113,6 +113,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
 
   return (
     <ErrorBoundary>
+      <LazyMotion features={domAnimation}>
       <MotionConfig reducedMotion="user">
         <div className="min-h-screen flex flex-col bg-gray-50 text-gray-900">
           {/* Sticky Header */}
@@ -159,7 +160,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
 
                   <AnimatePresence>
                     {toolsDropdownOpen && (
-                      <motion.div
+                      <m.div
                         initial={{ opacity: 0, y: 8, scale: 0.98 }}
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: 8, scale: 0.98 }}
@@ -191,7 +192,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
                         >
                           View all {TOOLS_LIST.length} tools
                         </Link>
-                      </motion.div>
+                      </m.div>
                     )}
                   </AnimatePresence>
                 </div>
@@ -227,7 +228,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
           <AnimatePresence>
             {mobileMenuOpen && (
               <div className="fixed inset-0 z-50 lg:hidden">
-                <motion.div
+                <m.div
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
@@ -236,7 +237,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
                   onClick={() => setMobileMenuOpen(false)}
                   aria-hidden="true"
                 />
-                <motion.nav
+                <m.nav
                   aria-label="Mobile navigation"
                   initial={{ x: '100%' }}
                   animate={{ x: 0 }}
@@ -348,21 +349,21 @@ export function Layout({ children }: { children?: React.ReactNode }) {
                       </div>
                     )}
                   </div>
-                </motion.nav>
+                </m.nav>
               </div>
             )}
           </AnimatePresence>
 
           {/* Main Content with Subtle Page Transition (initial=false during SSR so HTML is never opacity:0) */}
           <main className="flex-1">
-            <motion.div
+            <m.div
               key={location.pathname}
               initial={hasMounted ? { opacity: 0, y: 12 } : false}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
             >
               {children ?? <Outlet />}
-            </motion.div>
+            </m.div>
           </main>
 
           {/* Footer with 4 Columns */}
@@ -538,6 +539,7 @@ export function Layout({ children }: { children?: React.ReactNode }) {
           <CookieBanner />
         </div>
       </MotionConfig>
+      </LazyMotion>
     </ErrorBoundary>
   );
 }

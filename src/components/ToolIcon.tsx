@@ -17,6 +17,9 @@ import {
   Lock,
   LockOpen,
   ScanText,
+  Crop,
+  GitCompare,
+  Wrench,
 } from 'lucide-react';
 import type { ToolSummary } from '../config/site';
 
@@ -64,5 +67,11 @@ export function ToolIcon({
       return <LockOpen className={className} aria-hidden="true" />;
     case 'ocr':
       return <ScanText className={className} aria-hidden="true" />;
+    case 'crop':
+      return <Crop className={className} aria-hidden="true" />;
+    case 'compare':
+      return <GitCompare className={className} aria-hidden="true" />;
+    case 'repair':
+      return <Wrench className={className} aria-hidden="true" />;
   }
 }

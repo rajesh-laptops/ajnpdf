@@ -1,4 +1,4 @@
-import { motion } from 'framer-motion';
+import { m } from 'framer-motion';
 
 interface ProcessingProgressProps {
   progress: number;
@@ -21,7 +21,7 @@ export function ProcessingProgress({ progress, label, onCancel }: ProcessingProg
       </div>
 
       <div className="w-full h-3.5 bg-gray-100 rounded-full overflow-hidden border border-gray-200">
-        <motion.div
+        <m.div
           className="h-full rounded-full bg-gradient-to-r from-brand via-brand-hover to-brand"
           initial={{ width: '0%' }}
           animate={{ width: `${clamped}%` }}

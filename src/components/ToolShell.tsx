@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { motion } from 'framer-motion';
+import { m } from 'framer-motion';
 import { Lock, AlertTriangle, X, ArrowRight, Check } from 'lucide-react';
 import { SITE_CONFIG, TOOLS_LIST, toCanonicalUrl } from '../config/site';
 import type { ToolContentData } from '../data/toolsData';
@@ -290,7 +290,7 @@ export function ToolShell({ tool, path, error, onClearError, children }: ToolShe
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {relatedTools.map((rel) => (
-              <motion.div
+              <m.div
                 key={rel.id}
                 whileHover={{ y: -4 }}
                 transition={{ duration: 0.18, ease: 'easeOut' }}
@@ -311,7 +311,7 @@ export function ToolShell({ tool, path, error, onClearError, children }: ToolShe
                     <ArrowRight className="w-4 h-4" aria-hidden="true" />
                   </span>
                 </Link>
-              </motion.div>
+              </m.div>
             ))}
           </div>
         </section>

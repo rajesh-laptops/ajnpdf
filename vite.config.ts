@@ -10,6 +10,44 @@ import { TOOLS_LIST } from './src/config/site.ts';
 
 const ROOT_DIR = import.meta.dirname;
 
+type ManifestChunk = { file: string; imports?: string[]; dynamicImports?: string[]; isEntry?: boolean };
+let manifestCache: Record<string, ManifestChunk> | null = null;
+
+/**
+ * vite-react-ssg preloads every chunk reachable through dynamic imports, so a
+ * tool page would preload the PDF engine, OCR, fonts and Office editors before
+ * the visitor has done anything. Keep only what the page needs to render: the
+ * route's chunks and their static imports. Heavy engines still load on demand.
+ */
+function pruneModulePreloads(html: string): string {
+  if (!manifestCache) {
+    const file = path.resolve(ROOT_DIR, 'dist/.vite/manifest.json');
+    if (!fs.existsSync(file)) return html;
+    manifestCache = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, ManifestChunk>;
+  }
+  const manifest = manifestCache;
+  const keyByFile = new Map(Object.entries(manifest).map(([key, chunk]) => [chunk.file, key]));
+  const linkRegex = /<link rel="modulepreload"[^>]*href="\/([^"]+)"[^>]*>\s*/g;
+  const preloaded = [...html.matchAll(linkRegex)].map((match) => keyByFile.get(match[1])).filter((key): key is string => Boolean(key));
+  // Editor fonts are fetched only when a font is actually used, never up front.
+  html = html.replace(/<link rel="preload" as="font"[^>]*>\s*/g, '');
+  if (!preloaded.length) return html;
+  const preloadedSet = new Set(preloaded);
+  const dynamicTargets = new Set<string>();
+  for (const key of preloadedSet) for (const target of manifest[key]?.dynamicImports ?? []) dynamicTargets.add(target);
+  const allowed = new Set<string>();
+  const visit = (key: string) => {
+    if (allowed.has(key)) return;
+    allowed.add(key);
+    for (const next of manifest[key]?.imports ?? []) visit(next);
+  };
+  for (const key of preloaded) if (!dynamicTargets.has(key)) visit(key);
+  return html.replace(linkRegex, (whole, file: string) => {
+    const key = keyByFile.get(file);
+    return !key || allowed.has(key) ? whole : '';
+  });
+}
+
 const PRERENDER_ROUTES = [
   '/',
   '/tools',
@@ -76,6 +114,7 @@ export default defineConfig(() => {
         // to the start of #root. Move them into <head> so crawlers and AdSense see them in <head>.
         const rootStartRegex =
           /(<div id="root"[^>]*>)((?:<title>[\s\S]*?<\/title>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*\basync\b[^>]*>[\s\S]*?<\/script>)+)/i;
+        html = pruneModulePreloads(html);
         const match = html.match(rootStartRegex);
         if (!match) {
           return html;

@@ -11,3 +11,4 @@ coverage/
 public/ocr/
 # pdf.js fonts/CMaps/decoders, copied from node_modules at build time
 public/pdfjs/
+server/admin-manifest.json

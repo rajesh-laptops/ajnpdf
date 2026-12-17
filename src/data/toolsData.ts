@@ -1,5 +1,6 @@
 import type { ToolId } from '../config/site';
 import { EXTRA_TOOLS_CONTENT } from './toolsDataExtra';
+import { NEW_TOOLS_CONTENT } from './toolsDataNew';
 
 export interface ToolStep {
   title: string;
@@ -655,4 +656,5 @@ const BASE_TOOLS_CONTENT: Record<'merge' | 'split' | 'compress' | 'jpg-to-pdf' |
 export const TOOLS_CONTENT: Record<ToolId, ToolContentData> = {
   ...BASE_TOOLS_CONTENT,
   ...EXTRA_TOOLS_CONTENT,
+  ...NEW_TOOLS_CONTENT,
 };

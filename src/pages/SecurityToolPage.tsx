@@ -148,6 +148,7 @@ export function SecurityToolPage({ mode }: { mode: 'protect' | 'unlock' }) {
       {runner.stage === 'idle' &&
         (!file ? (
           <DropZone
+            keepRestrictions
             accept=".pdf,application/pdf"
             title={mode === 'protect' ? 'Drop a PDF to add a password' : 'Drop a locked PDF'}
             subtitle={mode === 'protect' ? 'AES-256 encryption in your browser' : 'You need to know the password'}

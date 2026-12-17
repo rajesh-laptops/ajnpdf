@@ -20,6 +20,9 @@ export type ErrorCode =
   | 'WRONG_PASSWORD'
   | 'NO_PASSWORD'
   | 'ENGINE_FAILED'
+  | 'INVALID_INPUT'
+  | 'TOO_MANY_PAGES'
+  | 'NO_TEXT'
   | 'UNKNOWN';
 
 export class AppError extends Error {
@@ -77,7 +80,7 @@ export function classifyError(tool: string, stage: ErrorStage, err: unknown): Ap
     lower.includes('not a pdf')
   ) {
     code = 'INVALID_PDF';
-    userMessage = 'This file does not look like a valid PDF.';
+    userMessage = 'This file does not look like a valid PDF, or it is damaged. Try Repair PDF, then use the repaired copy.';
   } else if (
     lower.includes('out of memory') ||
     lower.includes('allocation failed') ||
@@ -954,7 +957,7 @@ export async function compressPdfFile(
     const outDoc = await PDFDocument.create();
 
     // In manual mode, calibrate the best quality tier that fits the target byte budget
-    let targetBytes = options.targetSizeBytes;
+    const targetBytes = options.targetSizeBytes;
     let accumulatedImageBytes = 0;
 
     if (options.mode === 'manual' && targetBytes && targetBytes > 0) {

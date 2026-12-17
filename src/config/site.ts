@@ -63,7 +63,10 @@ export type ToolId =
   | 'scan'
   | 'protect'
   | 'unlock'
-  | 'ocr';
+  | 'ocr'
+  | 'repair'
+  | 'crop'
+  | 'compare';
 
 export type ToolGroup = 'Edit & Sign' | 'Organize' | 'Optimize' | 'Convert' | 'Security';
 
@@ -254,6 +257,36 @@ export const TOOLS_LIST: ToolSummary[] = [
     path: '/ocr-pdf',
     description: 'Make scanned PDFs searchable and copy their text, including Hindi and Telugu.',
     actionLabel: 'Recognize text',
+  },
+  {
+    id: 'crop',
+    group: 'Organize',
+    isNew: true,
+    name: 'Crop PDF',
+    shortName: 'Crop PDF',
+    path: '/crop-pdf',
+    description: 'Trim margins, borders, headers and footers without losing quality.',
+    actionLabel: 'Crop PDF',
+  },
+  {
+    id: 'compare',
+    group: 'Edit & Sign',
+    isNew: true,
+    name: 'Compare PDF',
+    shortName: 'Compare PDF',
+    path: '/compare-pdf',
+    description: 'See every word added or removed between two versions of a document.',
+    actionLabel: 'Compare PDFs',
+  },
+  {
+    id: 'repair',
+    group: 'Optimize',
+    isNew: true,
+    name: 'Repair PDF',
+    shortName: 'Repair PDF',
+    path: '/repair-pdf',
+    description: 'Fix damaged PDFs that will not open or show errors.',
+    actionLabel: 'Repair PDF',
   },
 ];
 

@@ -16,7 +16,10 @@ export type TrackableTool =
   | 'scan-to-pdf'
   | 'protect-pdf'
   | 'unlock-pdf'
-  | 'ocr-pdf';
+  | 'ocr-pdf'
+  | 'repair-pdf'
+  | 'crop-pdf'
+  | 'compare-pdf';
 
 const TRACK_ENDPOINT = '/api/track';
 

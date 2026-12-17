@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import { m } from 'framer-motion';
 import { Upload, Loader2 } from 'lucide-react';
 import { SITE_CONFIG } from '../config/site';
 import { clearSharedFile, fileMatchesAccept, hasSharedFlag, peekSharedFile, removeSharedFlagFromUrl } from '../utils/sharedFile';
@@ -13,6 +13,15 @@ interface DropZoneProps {
   busy?: boolean;
   compact?: boolean;
   onFilesSelected: (files: File[]) => void;
+  /** Keep owner-password restrictions (Protect/Unlock need to see them). */
+  keepRestrictions?: boolean;
+}
+
+/** Open restriction-only PDFs (no open password) so every tool can process them. */
+export async function prepareFiles(files: File[]): Promise<File[]> {
+  if (!files.some((file) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf')) return files;
+  const { removeOwnerOnlyRestrictions } = await import('../utils/qpdf');
+  return Promise.all(files.map((file) => removeOwnerOnlyRestrictions(file)));
 }
 
 export function DropZone({
@@ -24,6 +33,7 @@ export function DropZone({
   busy = false,
   compact = false,
   onFilesSelected,
+  keepRestrictions = false,
 }: DropZoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -37,7 +47,7 @@ export function DropZone({
       if (cancelled || !shared || !fileMatchesAccept(shared, accept)) return;
       await clearSharedFile();
       removeSharedFlagFromUrl();
-      onFilesSelected([shared]);
+      onFilesSelected(keepRestrictions ? [shared] : await prepareFiles([shared]).catch(() => [shared]));
     })();
     return () => {
       cancelled = true;
@@ -48,14 +58,19 @@ export function DropZone({
   const handleFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
-    onFilesSelected(multiple ? files : [files[0]]);
+    const chosen = multiple ? files : [files[0]];
+    if (keepRestrictions) {
+      onFilesSelected(chosen);
+      return;
+    }
+    void prepareFiles(chosen).then(onFilesSelected, () => onFilesSelected(chosen));
   };
 
   return (
     <div
       role="button"
       tabIndex={0}
-      aria-label={title}
+      aria-busy={busy || undefined}
       onClick={() => !busy && inputRef.current?.click()}
       onKeyDown={(e) => {
         if (!busy && (e.key === 'Enter' || e.key === ' ')) {
@@ -97,6 +112,8 @@ export function DropZone({
       <input
         ref={inputRef}
         type="file"
+        aria-label={title}
+        tabIndex={-1}
         accept={accept}
         multiple={multiple}
         className="sr-only"
@@ -107,7 +124,7 @@ export function DropZone({
       />
 
       <div className="flex flex-col items-center">
-        <motion.div
+        <m.div
           animate={isDragging ? { y: [0, -6, 0] } : { y: 0 }}
           transition={
             isDragging
@@ -123,7 +140,7 @@ export function DropZone({
           ) : (
             <Upload className={compact ? 'w-5 h-5' : 'w-6 h-6 sm:w-7 sm:h-7'} aria-hidden="true" />
           )}
-        </motion.div>
+        </m.div>
 
         <p className={`font-semibold text-gray-900 max-w-lg ${compact ? 'text-sm' : 'text-base sm:text-lg'}`}>
           {busy ? 'Reading file...' : title}

@@ -1,17 +1,20 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
-import { History, Loader2, ScanText, ShieldCheck, Type } from 'lucide-react';
+import { History, Loader2 } from 'lucide-react';
 import { TOOLS_CONTENT } from '../data/toolsData';
 import { ToolShell } from '../components/ToolShell';
 import { DropZone } from '../components/DropZone';
 import { clearRestoreRecord, loadRestoreRecord, validatePdfFile, type RestoreRecord } from '../editor/editorRuntime';
+import { OFFICE_ACCEPT, officeKindOf, validateOfficeFile, type OfficeKind } from '../office/common';
 
 // The editor (pdf.js, OCR, export engine) loads only when a PDF is opened.
 const PdfEditor = lazy(() => import('../editor/PdfEditor'));
+const OfficeEditor = lazy(() => import('../office/OfficeEditor'));
 
 const RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export function EditPdfPage() {
   const [file, setFile] = useState<File | null>(null);
+  const [office, setOffice] = useState<{ file: File; kind: OfficeKind } | null>(null);
   const [restore, setRestore] = useState<RestoreRecord | undefined>(undefined);
   const [saved, setSaved] = useState<RestoreRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +39,16 @@ export function EditPdfPage() {
     setError(null);
     setChecking(true);
     try {
+      const kind = /\.pdf$/i.test(picked.name) || picked.type === 'application/pdf' ? null : officeKindOf(picked);
+      if (kind || /\.(doc|xls|ppt|docm|xlsm|pptm)$/i.test(picked.name)) {
+        const officeProblem = await validateOfficeFile(picked);
+        if (officeProblem) {
+          setError(officeProblem);
+          return;
+        }
+        setOffice({ file: picked, kind: kind as OfficeKind });
+        return;
+      }
       const problem = await validatePdfFile(picked);
       if (problem) {
         setError(problem);
@@ -86,32 +99,21 @@ export function EditPdfPage() {
         )}
 
         <DropZone
-          accept=".pdf,application/pdf"
-          title="Drop a PDF here to edit it"
-          subtitle="Edit existing text, scanned text, images and pages, right in your browser"
-          buttonLabel="Select PDF file"
-          busy={checking || Boolean(file)}
+          accept={`.pdf,application/pdf,${OFFICE_ACCEPT}`}
+          title="Drop a PDF, Word, Excel or PowerPoint file"
+          subtitle="Edit it right here and download the same format"
+          buttonLabel="Select file"
+          busy={checking || Boolean(file) || Boolean(office)}
           onFilesSelected={(files) => void open(files)}
         />
 
-        <ul className="grid gap-3 sm:grid-cols-3" aria-label="What you can do">
-          <li className="rounded-2xl border border-gray-200 bg-white p-4">
-            <Type className="h-5 w-5 text-brand" aria-hidden="true" />
-            <p className="mt-2 text-sm font-semibold text-gray-900">Change any text</p>
-            <p className="mt-1 text-xs leading-5 text-gray-600">Tap a word or line and type. The old text is removed from the file, not just hidden.</p>
-          </li>
-          <li className="rounded-2xl border border-gray-200 bg-white p-4">
-            <ScanText className="h-5 w-5 text-brand" aria-hidden="true" />
-            <p className="mt-2 text-sm font-semibold text-gray-900">Edit scanned pages</p>
-            <p className="mt-1 text-xs leading-5 text-gray-600">Built-in OCR reads scans and tables in English, Hindi, Telugu, Tamil and more.</p>
-          </li>
-          <li className="rounded-2xl border border-gray-200 bg-white p-4">
-            <ShieldCheck className="h-5 w-5 text-brand" aria-hidden="true" />
-            <p className="mt-2 text-sm font-semibold text-gray-900">Private by design</p>
-            <p className="mt-1 text-xs leading-5 text-gray-600">Your PDF never leaves your device. Nothing is uploaded.</p>
-          </li>
-        </ul>
       </div>
+
+      {office && (
+        <Suspense fallback={null}>
+          <OfficeEditor file={office.file} kind={office.kind} onClose={() => setOffice(null)} />
+        </Suspense>
+      )}
 
       {file && (
         <Suspense
